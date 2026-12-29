@@ -1344,6 +1344,9 @@ export const ExperimentDetail = () => {
               <span className="text-sm font-medium text-slate-500">ID: {experiment.id}</span>
             </div>
             <h1 className="text-3xl font-bold text-slate-900">{experiment.title}</h1>
+            {experiment.curingEquipment && (
+              <p className="mt-1 break-all text-sm text-slate-600">固化設備：{experiment.curingEquipment}</p>
+            )}
           </div>
           <div className={cn(
             "flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-bold",

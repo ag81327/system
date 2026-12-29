@@ -2,6 +2,15 @@ import React, { useState, useEffect } from 'react';
 import { X, Sliders, RotateCcw, Check, Sparkles } from 'lucide-react';
 import { Sample, TestItem } from '../types';
 
+const isFC = (name: string) => /(?:\bFC\b|屈光度|^(?:焦距|度數)$)/i.test(name.trim());
+
+function fcLimits(value: string) {
+  const power = Number(value);
+  if (!value.trim() || !Number.isFinite(power)) return { min: '', max: '' };
+  const format = (n: number) => String(Number(n.toFixed(10)));
+  return { min: format(power - 0.25), max: format(power + 0.25) };
+}
+
 interface SpecValue {
   min?: number;
   max?: number;
@@ -64,12 +73,14 @@ export const SampleSpecModal: React.FC<SampleSpecModalProps> = ({
     .map(r => testItems.find(t => t.id === r.testItemId))
     .filter((t): t is TestItem => !!t);
 
-  const handleFieldChange = (itemId: string, field: 'min' | 'max' | 'target', val: string) => {
+  const handleFieldChange = (item: TestItem, field: 'min' | 'max' | 'target', val: string) => {
+    const itemId = item.id;
     setSpecs(prev => ({
       ...prev,
       [itemId]: {
         ...(prev[itemId] || { min: '', max: '', target: '' }),
-        [field]: val
+        [field]: val,
+        ...(field === 'target' && isFC(item.name) ? fcLimits(val) : {})
       }
     }));
   };
@@ -231,20 +242,20 @@ export const SampleSpecModal: React.FC<SampleSpecModalProps> = ({
                         type="number"
                         step="any"
                         value={current.min}
-                        onChange={(e) => handleFieldChange(item.id, 'min', e.target.value)}
+                        onChange={(e) => handleFieldChange(item, 'min', e.target.value)}
                         placeholder={defaultMin !== undefined ? `預設: ${defaultMin}` : '未設定'}
                         className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-200"
                       />
                     </div>
                     <div>
                       <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
-                        樣品目標值
+                        {isFC(item.name) ? '樣品目標值（±0.25 D）' : '樣品目標值'}
                       </label>
                       <input
                         type="number"
                         step="any"
                         value={current.target}
-                        onChange={(e) => handleFieldChange(item.id, 'target', e.target.value)}
+                        onChange={(e) => handleFieldChange(item, 'target', e.target.value)}
                         placeholder={defaultTarget !== undefined ? `預設: ${defaultTarget}` : '未設定'}
                         className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-200"
                       />
@@ -257,7 +268,7 @@ export const SampleSpecModal: React.FC<SampleSpecModalProps> = ({
                         type="number"
                         step="any"
                         value={current.max}
-                        onChange={(e) => handleFieldChange(item.id, 'max', e.target.value)}
+                        onChange={(e) => handleFieldChange(item, 'max', e.target.value)}
                         placeholder={defaultMax !== undefined ? `預設: ${defaultMax}` : '未設定'}
                         className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-mono outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-200"
                       />

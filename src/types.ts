@@ -48,6 +48,7 @@ export interface Experiment {
   id: string;
   projectId: string;
   title: string;
+  curingEquipment?: string;
   date: string;
   operator: string;
   observations: string;

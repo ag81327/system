@@ -278,7 +278,7 @@ export const ExperimentList = () => {
 
       // Check if every keyword matches at least one target field
       return terms.every(term => {
-        const matchesTitle = exp.title?.toLowerCase().includes(term);
+        const matchesTitle = exp.title?.toLowerCase().includes(term) || exp.curingEquipment?.toLowerCase().includes(term);
         const matchesOperator = exp.operator?.toLowerCase().includes(term);
         const matchesFormulationName = exp.formulationName?.toLowerCase().includes(term);
         const matchesProject = projName.includes(term);
@@ -523,7 +523,7 @@ export const ExperimentList = () => {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
             <input 
               type="text" 
-              placeholder="搜尋實驗標題、模具批號、材料名稱、配方、內容或人員..." 
+              placeholder="搜尋實驗標題、固化設備、模具批號、材料名稱、配方、內容或人員..."
               value={searchQuery}
               onChange={(e) => handleSearchChange(e.target.value)}
               className="w-full pl-10 pr-9 py-2 bg-slate-50 border-transparent focus:bg-white focus:border-brand-500 focus:ring-4 focus:ring-brand-50 rounded-lg text-sm transition-all outline-none"
@@ -617,7 +617,7 @@ export const ExperimentList = () => {
                         { id: 'all', label: '全部內容', desc: '標題、模具、材料名稱、配方、備註與人員' },
                         { id: 'mold', label: '模具批號', desc: '搜尋使用特定模具的實驗' },
                         { id: 'material', label: '材料名稱與配方', desc: '搜尋使用相同材料的實驗' },
-                        { id: 'title', label: '僅實驗標題', desc: '依標題名稱查找' },
+                        { id: 'title', label: '實驗標題與固化設備', desc: '依標題或設備名稱查找' },
                         { id: 'content', label: '實驗內容與備註', desc: '觀察、異常、結論、建議與參數' },
                         { id: 'operator', label: '實驗人員', desc: '依操作人員姓名查找' }
                       ].map(item => (
@@ -897,6 +897,9 @@ export const ExperimentList = () => {
                             <span className="text-sm font-bold text-slate-900 group-hover:text-brand-600 transition-colors">
                               {exp.title}
                             </span>
+                            {exp.curingEquipment && (
+                              <span className="mt-1 break-all text-xs text-slate-600">固化設備：{exp.curingEquipment}</span>
+                            )}
 
                             {/* 搜尋命中詳細標籤 */}
                             {highlights && (

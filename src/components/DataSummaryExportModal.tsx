@@ -323,7 +323,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               return '';
             })();
 
-            const curEquip = (() => {
+            const curEquip = exp.curingEquipment ?? (() => {
               const cond = exp.processConditions?.find(c => c.name?.includes('設備') || c.name?.includes('機台') || c.name?.includes('固化機') || (c as any).equipment);
               return (cond as any)?.equipment || cond?.name || '';
             })();
@@ -1336,7 +1336,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               <td style="width:${segments[2]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">配置時間</td>
               <td style="width:${segments[3]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.prepareTime || ''}</td>
               <td style="width:${segments[4]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">固化設備</td>
-              <td style="width:${segments[5]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.curingEquipment || ''}</td>
+              <td style="width:${segments[5]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${escapeHtml(block.curingEquipment)}</td>
               <td style="width:${segments[6]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">固化能量</td>
               <td style="width:${segments[7]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.curingEnergy || ''}</td>
               </tr></tbody></table>

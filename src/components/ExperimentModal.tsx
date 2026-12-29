@@ -58,6 +58,7 @@ export const ExperimentModal = ({ isOpen, onClose, onSave, initialData }: Experi
       setFormData({
         projectId: initialData.projectId,
         title: initialData.title,
+        ...(initialData.curingEquipment !== undefined && { curingEquipment: initialData.curingEquipment }),
         date: initialData.date,
         operator: initialData.operator,
         observations: initialData.observations,
@@ -89,7 +90,9 @@ export const ExperimentModal = ({ isOpen, onClose, onSave, initialData }: Experi
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSave(formData);
+    onSave(formData.curingEquipment === undefined ? formData : {
+      ...formData, curingEquipment: formData.curingEquipment.trim()
+    });
   };
 
   return (
@@ -135,6 +138,17 @@ export const ExperimentModal = ({ isOpen, onClose, onSave, initialData }: Experi
                 />
               </div>
             </div>
+
+            <label className="block space-y-2">
+              <span className="text-xs font-bold text-slate-500 tracking-wider">固化設備（選填）</span>
+              <input
+                type="text"
+                value={formData.curingEquipment ?? ''}
+                onChange={e => setFormData({ ...formData, curingEquipment: e.target.value })}
+                placeholder="輸入固化設備名稱或編號"
+                className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:bg-white focus:border-brand-500 focus:ring-4 focus:ring-brand-50 outline-none transition-all"
+              />
+            </label>
 
             <div className="grid grid-cols-3 gap-4">
               <div className="space-y-2">
