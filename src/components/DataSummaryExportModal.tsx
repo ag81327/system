@@ -55,6 +55,10 @@ import {
 const headerPairs = (count: 3 | 4) =>
   Array.from({ length: count * 2 }, (_, i) => ((i % 2 === 0 ? 4 : 36 / count - 4) / 36 * 100) + '%');
 
+const ctFormat = new Intl.NumberFormat('en-US', {
+  useGrouping: false, minimumFractionDigits: 3, maximumFractionDigits: 3,
+});
+
 const moldKeys = ['upperBatch','upperCavity','lowerBatch','lowerPower'] as const;
 const moldLabels = ['上蓋批次','上蓋穴號','下蓋批次','下蓋度數'];
 
@@ -331,7 +335,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
             const rawDate = firstSample?.measureDate || exp.date || firstSample?.createdAt || new Date().toISOString();
             const dateStr = rawDate.includes('T') ? rawDate.split('T')[0] : rawDate;
 
-            // 3. 建立樣品列 (尺寸數據格式化為小數點後 2 位)
+            // 3. 建立樣品列 (保留原始精度)
             const rows: ReportRow[] = samples.map((s, idx) => {
               const getDimensionMean = (aliases: string[], lensKey: keyof any): string | number => {
                 if (s.lensRows && s.lensRows.length > 0) {
@@ -532,7 +536,12 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     return `共彙整 ${reportBlocks.length} 筆實驗 (${moldComboRecords.length} 組上下蓋搭配組合)`;
   }, [reportBlocks, moldComboRecords.length]);
 
-  const displayMean = (value: number | string) => typeof value === 'number' ? Number(value.toFixed(2)) : value;
+  const displayMean = (value: number | string, key: ExportCharKey) => {
+    if (key === 'ct' && String(value).trim() && Number.isFinite(Number(value))) {
+      return ctFormat.format(Number(value));
+    }
+    return typeof value === 'number' ? Number(value.toFixed(2)) : value;
+  };
   const meanColor = (block: ReportBlock, row: ReportRow, key: ExportCharKey) => {
     const value = row[key];
     const mean = String(value).trim() ? Number(value) : NaN;
@@ -901,14 +910,15 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     }));
   };
 
-  // 計算平均 / 合計列 (平均值顯示至小數點後第 2 位，滿足用戶需求 1)
+  // 計算平均 / 合計列
   const calculateBlockSummary = (rows: ReportRow[], defectColumns: string[]) => {
     const calcAvg = (key: keyof Omit<ReportRow, 'defects'>) => {
       const nums = rows
         .map(r => typeof r[key] === 'number' ? r[key] as number : parseFloat(String(r[key])))
         .filter(n => !isNaN(n));
       if (nums.length === 0) return '-';
-      return Number((nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(2));
+      const mean = nums.reduce((a, b) => a + b, 0) / nums.length;
+      return key === 'ct' ? mean : Number(mean.toFixed(2));
     };
 
     const calcDefectSum = (defName: string) => {
@@ -1171,11 +1181,19 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       return isNaN(num) ? String(v) : Number(num.toFixed(2));
     };
 
+    const excelMean = (value: number | string, key: ExportCharKey) => {
+      if (key !== 'ct') return formatVal(value);
+      const formatted = displayMean(value, key);
+      return String(formatted).trim() && Number.isFinite(Number(formatted))
+        ? { t: 'n', v: Number(formatted), z: '0.000' }
+        : formatted || '-';
+    };
+
     block.rows.forEach((r) => {
       const rowIdx = startRow + data.length;
       const vals: any[] = [
         ...moldValues(block.experimentId, r.id), r.sampleCount ?? '—',
-        ...visibleCharCols.map(c => formatVal(r[c.key])),
+        ...visibleCharCols.map(c => excelMean(r[c.key], c.key)),
         ...visibleDefectCols.map(dName => formatVal(r.defects?.[dName] ?? 0)),
         ...(showGrades ? [formatVal(r.gradeA), formatVal(r.gradeB), formatVal(r.gradeC)] : []),
       ];
@@ -1188,7 +1206,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       const sum = calculateBlockSummary(block.rows, visibleDefectCols);
       const sumVals: any[] = [
         sum.sampleCode, '', '', '', sum.sampleCount,
-        ...visibleCharCols.map(c => sum[c.key]),
+        ...visibleCharCols.map(c => excelMean(sum[c.key], c.key)),
         ...visibleDefectCols.map(dName => sum.defects[dName] ?? 0),
         ...(showGrades ? [sum.gradeA, sum.gradeB, sum.gradeC] : []),
       ];
@@ -1371,7 +1389,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                 <tr style="background: ${rowBg};">
                   ${moldValues(block.experimentId, r.id).map((v,i) => `<td colspan="${sampleSeg.moldSegs[i].span}" style="border: 1px solid #000000; font-weight: bold; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${escapeHtml(v)}</td>`).join('')}
                   <td colspan="${sampleSeg.countSeg.span}" style="border:1px solid #000;padding:3px 2px">${r.sampleCount ?? "—"}</td>
-                  ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="background:${meanColor(block, r, c.key)}; border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${escapeHtml(displayMean(r[c.key]))}</td>`).join('')}
+                  ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="background:${meanColor(block, r, c.key)}; border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${escapeHtml(displayMean(r[c.key], c.key))}</td>`).join('')}
                   ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.defects[d] ?? 0}</td>`).join('')}
                   ${showGrades ? `
                     <td colspan="${gradeSegs[0].span}" style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeA ?? 0}</td>
@@ -1387,7 +1405,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               <tr style="background: #fef3c7; font-weight: bold; border-top: 2px solid #000000; border-bottom: 2px solid #000000;">
                 <td colspan="${sampleSeg.span}" style="border: 1px solid #000000; color: #78350f; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.sampleCode}</td>
                 <td colspan="${sampleSeg.countSeg.span}" style="border:1px solid #000;padding:3px 2px">${sum.sampleCount}</td>
-                ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum[c.key]}</td>`).join('')}
+                ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${displayMean(sum[c.key], c.key)}</td>`).join('')}
                 ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.defects[d] ?? 0}</td>`).join('')}
                 ${showGrades ? `
                   <td colspan="${gradeSegs[0].span}" style="border: 1px solid #000000; background: #ddd6fe; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeA}</td>
@@ -1690,7 +1708,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                 </span>
               </h2>
               <p className="text-[11px] text-slate-500">
-                依樣品彙整尺寸平均值(預設小數點後2位)與實際缺陷件數；支援資料庫缺陷主檔選單、A4 橫向 PDF 匯出。
+                依樣品彙整尺寸平均值（CT 顯示至小數點後 3 位）與實際缺陷件數；支援資料庫缺陷主檔選單、A4 橫向 PDF 匯出。
               </p>
             </div>
           </div>
@@ -2690,7 +2708,13 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                                 <td style={{ backgroundColor: meanColor(block, row, c.key) }} key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-0.5 font-mono">
                                   <input
                                     type="text"
-                                    value={displayMean(row[c.key])}
+                                    value={typeof row[c.key] === 'string' ? row[c.key] : displayMean(row[c.key], c.key)}
+                                    onBlur={() => {
+                                      const value = row[c.key];
+                                      if (c.key === 'ct' && typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) {
+                                        handleUpdateRowCell(block.experimentId, row.id, c.key, Number(value));
+                                      }
+                                    }}
                                     onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, c.key, e.target.value)}
                                     className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
                                   />
@@ -2751,7 +2775,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                               <td colSpan={sampleSeg.countSeg.span} className="border-r border-slate-900 font-mono text-[11px]">{sum.sampleCount}</td>
                               {visibleCharCols.map((c, cIdx) => (
                                 <td key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-1 font-mono text-[11px]">
-                                  {sum[c.key]}
+                                  {displayMean(sum[c.key], c.key)}
                                 </td>
                               ))}
                               
@@ -2785,7 +2809,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
         <div className="px-5 py-3 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 print:hidden shrink-0">
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-            <span>鏡片缺陷數量由樣品資料自動帶入，無法在此編輯。平均值顯示至小數點後 2 位。</span>
+            <span>鏡片缺陷數量由樣品資料自動帶入，無法在此編輯。CT 顯示至小數點後 3 位，其餘平均值至多 2 位。</span>
           </div>
 
           <div className="flex items-center gap-2.5">
