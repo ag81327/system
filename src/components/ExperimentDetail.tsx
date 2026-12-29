@@ -137,6 +137,20 @@ const DecimalInput: React.FC<DecimalInputProps> = ({
   );
 };
 
+const mapTestItemNameToLensColKey = (itemName?: string): string | null => {
+  if (!itemName) return null;
+  const clean = itemName.trim().toLowerCase().replace(/[\s\-_]/g, '');
+  if (clean === 'dia' || clean.includes('直徑')) return 'dia';
+  if (clean === 'bc' || clean.includes('基弧') || clean.includes('弧度')) return 'bc';
+  if (clean === 'ct' || clean.includes('中心厚')) return 'ct';
+  if (clean === 'et1' || clean.includes('邊厚1')) return 'et1';
+  if (clean === 'et2' || clean.includes('邊厚2')) return 'et2';
+  if (clean === 'et3' || clean.includes('邊厚3')) return 'et3';
+  if (clean === 'et4' || clean.includes('邊厚4')) return 'et4';
+  if (clean.includes('fc') || clean.includes('屈光度') || clean.includes('焦距') || clean.includes('度數')) return 'fc';
+  return null;
+};
+
 export const ExperimentDetail = () => {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -263,11 +277,16 @@ export const ExperimentDetail = () => {
       message: `確定要從此樣品中移除「${item?.name || '此項目'}」嗎？`,
       type: 'confirm',
       onConfirm: async () => {
+        const removedColKey = mapTestItemNameToLensColKey(item?.name);
         const updatedSamples = samples.map(s => {
           if (s.id === sampleId) {
+            const nextEnabledCols = Array.isArray(s.enabledLensColumns) && removedColKey
+              ? s.enabledLensColumns.filter(c => c !== removedColKey)
+              : s.enabledLensColumns;
             return {
               ...s,
-              results: (s.results || []).filter(r => r.testItemId !== testItemId)
+              results: (s.results || []).filter(r => r.testItemId !== testItemId),
+              enabledLensColumns: nextEnabledCols,
             };
           }
           return s;
@@ -309,7 +328,36 @@ export const ExperimentDetail = () => {
       }
     });
 
-    const updatedSamples = samples.map(s => s.id === sampleId ? { ...s, results: newResults } : s);
+    const selectedMeasKeys = Array.from(
+      new Set(
+        selectedItemIds
+          .map(itemId => mapTestItemNameToLensColKey(testItems.find(t => t.id === itemId)?.name))
+          .filter((k): k is string => Boolean(k))
+      )
+    );
+
+    const updatedSamples = samples.map(s => {
+      if (s.id !== sampleId) return s;
+      let nextEnabledCols = s.enabledLensColumns;
+      if (Array.isArray(s.enabledLensColumns)) {
+        const preservedNonMeas = s.enabledLensColumns.filter(c => c === 'defects' || c === 'grain');
+        nextEnabledCols = [...selectedMeasKeys, ...preservedNonMeas];
+      } else if (s.lensRows && s.lensRows.length > 0) {
+        const nonMeas: string[] = [];
+        const hasDef = (s.defects?.some((d: any) => d.count > 0)) ||
+          s.lensRows.some((lr: any) => Object.values(lr.defects || {}).some(Boolean));
+        const hasGrn = Boolean(s.gradeA || s.gradeB || s.gradeC) ||
+          s.lensRows.some((lr: any) => Boolean(lr.grainGrade));
+        if (hasDef) nonMeas.push('defects');
+        if (hasGrn) nonMeas.push('grain');
+        nextEnabledCols = [...selectedMeasKeys, ...nonMeas];
+      }
+      return {
+        ...s,
+        results: newResults,
+        enabledLensColumns: nextEnabledCols,
+      };
+    });
     setSamples(updatedSamples);
     await savePersistentSamples(id || 'e1', updatedSamples);
     setSampleForTestItemSelect(null);
@@ -319,10 +367,15 @@ export const ExperimentDetail = () => {
   const [expandedLensRowsMap, setExpandedLensRowsMap] = useState<Record<string, boolean>>({});
 
   const handleBatchSaveSamples = async (sampleOrSamples: Sample | Sample[], newTestItems?: TestItem[]) => {
+    const expId = id || 'e1';
+
     if (newTestItems && newTestItems.length > 0) {
       const updatedItems = [...testItems, ...newTestItems];
       setTestItems(updatedItems);
-      await savePersistentTestItems(updatedItems);
+      // Persist only newly created items in background without blocking modal close
+      void Promise.all(newTestItems.map(item => savePersistentTestItem(item))).catch(err =>
+        console.warn('Background testItem save warning:', err)
+      );
     }
 
     const incoming = Array.isArray(sampleOrSamples) ? sampleOrSamples : [sampleOrSamples];
@@ -338,20 +391,29 @@ export const ExperimentDetail = () => {
     }
 
     setSamples(updated);
-    await savePersistentSamples(id || 'e1', updated);
 
     // Sync operator back to experiment header if updated in Smart Sample Modal
     const latestOperator = incoming[incoming.length - 1]?.operator?.trim();
+    let updatedExpToSave: Experiment | null = null;
     if (experiment && latestOperator && latestOperator !== experiment.operator) {
-      const updatedExp = { ...experiment, operator: latestOperator };
-      setExperiment(updatedExp);
-      await savePersistentExperiment(updatedExp);
+      updatedExpToSave = { ...experiment, operator: latestOperator };
+      setExperiment(updatedExpToSave);
     }
 
     if (!Array.isArray(sampleOrSamples)) {
       toast.success(`成功建立樣品卡片「${sampleOrSamples.sampleCode}」！(同一批次數據已統整於此卡片)`);
     } else {
       toast.success(`成功建立 ${incoming.length} 筆樣品數據！`);
+    }
+
+    // Write localStorage immediately & sync Cloud Firestore asynchronously so UI closes at once
+    void savePersistentSamples(expId, updated).catch(err =>
+      console.warn('Background sample save warning:', err)
+    );
+    if (updatedExpToSave) {
+      void savePersistentExperiment(updatedExpToSave).catch(err =>
+        console.warn('Background experiment operator sync warning:', err)
+      );
     }
   };
 
@@ -2227,11 +2289,48 @@ export const ExperimentDetail = () => {
                     </div>
 
                     {expandedLensRowsMap[sample.id] && (() => {
+                      const selectedCardColKeys = new Set(
+                        sampleResults
+                          .map(({ item }) => mapTestItemNameToLensColKey(item.name))
+                          .filter((k): k is string => Boolean(k))
+                      );
+                      const hasExplicitCols = Array.isArray(sample.enabledLensColumns);
+
                       const isColVisible = (colKey: string) => {
-                        if (sample.enabledLensColumns && sample.enabledLensColumns.length > 0) {
-                          return sample.enabledLensColumns.includes(colKey);
+                        if (colKey === 'defects') {
+                          if (hasExplicitCols) {
+                            return sample.enabledLensColumns!.includes('defects');
+                          }
+                          return (
+                            Boolean(sample.defects?.some((d: any) => d.count > 0)) ||
+                            sample.lensRows!.some((lr: any) =>
+                              Object.values(lr.defects || {}).some(Boolean)
+                            )
+                          );
                         }
-                        return true;
+
+                        if (colKey === 'grain') {
+                          if (hasExplicitCols) {
+                            return sample.enabledLensColumns!.includes('grain');
+                          }
+                          return (
+                            Boolean(sample.gradeA || sample.gradeB || sample.gradeC) ||
+                            sample.lensRows!.some((lr: any) => Boolean(lr.grainGrade))
+                          );
+                        }
+
+                        // Measurement columns (dia, bc, ct, et1..et4, fc):
+                        // 1. Must not be unchecked in enabledLensColumns (if recorded)
+                        if (hasExplicitCols && !sample.enabledLensColumns!.includes(colKey)) {
+                          return false;
+                        }
+                        // 2. Must be among the card's selected test items (or have recorded values if card has no results list)
+                        if (sampleResults.length > 0) {
+                          return selectedCardColKeys.has(colKey);
+                        }
+                        return sample.lensRows!.some(
+                          (lr: any) => lr[colKey] !== undefined && lr[colKey] !== null && lr[colKey] !== ''
+                        );
                       };
                       return (
                       <div className="overflow-x-auto border border-slate-200 rounded-xl bg-white max-h-[340px] overflow-y-auto">

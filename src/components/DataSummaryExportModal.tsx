@@ -18,7 +18,8 @@ import {
   ChevronDown,
   FileDown,
   Loader2,
-  Database
+  Database,
+  Settings2
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { Experiment, Sample, TestItem, DefectMaster } from '../types';
@@ -64,6 +65,51 @@ export interface CandidateDefect {
   source: 'master' | 'sample' | 'preset';
 }
 
+export type ExportCharKey = 'dia' | 'bc' | 'ct' | 'et1' | 'et2' | 'et3' | 'et4' | 'power';
+export type ExportToggleKey = ExportCharKey | 'defects' | 'grades';
+
+const EXPORT_CHAR_COLUMNS: {
+  key: ExportCharKey;
+  label: string;
+  unit: string;
+  excelHeader: string;
+}[] = [
+  { key: 'dia', label: 'DIA', unit: '(mm)', excelHeader: 'DIA\n(mm)' },
+  { key: 'bc', label: 'BC', unit: '(mm)', excelHeader: 'BC\n(mm)' },
+  { key: 'ct', label: 'CT', unit: '(um)', excelHeader: 'CT\n(um)' },
+  { key: 'et1', label: 'ET-1', unit: '(um)', excelHeader: 'ET-1\n(um)' },
+  { key: 'et2', label: 'ET-2', unit: '(um)', excelHeader: 'ET-2\n(um)' },
+  { key: 'et3', label: 'ET-3', unit: '(um)', excelHeader: 'ET-3\n(um)' },
+  { key: 'et4', label: 'ET-4', unit: '(um)', excelHeader: 'ET-4\n(um)' },
+  { key: 'power', label: '度數', unit: '(D)', excelHeader: '度數\n(D)' },
+];
+
+const EXPORT_TOGGLE_OPTIONS: { key: ExportToggleKey; label: string }[] = [
+  { key: 'dia', label: 'DIA' },
+  { key: 'bc', label: 'BC' },
+  { key: 'ct', label: 'CT' },
+  { key: 'et1', label: 'ET-1' },
+  { key: 'et2', label: 'ET-2' },
+  { key: 'et3', label: 'ET-3' },
+  { key: 'et4', label: 'ET-4' },
+  { key: 'power', label: '度數 (FC)' },
+  { key: 'defects', label: '鏡片缺陷' },
+  { key: 'grades', label: '出貨標準分級' },
+];
+
+const ALL_EXPORT_TOGGLES_ON: Record<ExportToggleKey, boolean> = {
+  dia: true,
+  bc: true,
+  ct: true,
+  et1: true,
+  et2: true,
+  et3: true,
+  et4: true,
+  power: true,
+  defects: true,
+  grades: true,
+};
+
 interface DataSummaryExportModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -86,6 +132,22 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
   const [previewAllStacked, setPreviewAllStacked] = useState<boolean>(false);
   const [isFullScreen, setIsFullScreen] = useState<boolean>(false);
   const [isExportModeModalOpen, setIsExportModeModalOpen] = useState<boolean>(false);
+  const [exportToggles, setExportToggles] = useState<Record<ExportToggleKey, boolean>>(
+    ALL_EXPORT_TOGGLES_ON
+  );
+
+  const handleToggleExportItem = (key: ExportToggleKey) => {
+    setExportToggles(prev => {
+      const nextVal = !prev[key];
+      const nextState = { ...prev, [key]: nextVal };
+      const hasAny = EXPORT_TOGGLE_OPTIONS.some(opt => nextState[opt.key]);
+      if (!hasAny) {
+        toast.warning('至少需勾選一項要輸出的檢測項目');
+        return prev;
+      }
+      return nextState;
+    });
+  };
 
   // 基礎資料設定中的「缺陷與等級定義」主檔
   const [dbDefectMasters, setDbDefectMasters] = useState<DefectMaster[]>([]);
@@ -123,10 +185,12 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
         setDbDefectMasters(validMasters);
 
         const sampleDefectCollector = new Set<string>();
+        const allLoadedSamples: Sample[] = [];
 
         const blocks: ReportBlock[] = await Promise.all(
           experiments.map(async (exp) => {
             const samples = await getPersistentSamples(exp.id);
+            allLoadedSamples.push(...samples);
             const firstSample = samples[0];
 
             // 1. 蒐集此實驗樣品「實際存在」的缺陷種類
@@ -294,6 +358,37 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
         setAllRecordedDefects(Array.from(sampleDefectCollector));
         setReportBlocks(blocks);
+
+        // 依樣品實際有勾選/有數據的檢測項目初始化預設勾選狀態（使用者仍可於上方自由勾選/取消）
+        const hasValInBlocks = (key: ExportCharKey) =>
+          blocks.some(b =>
+            b.rows.some(r => r[key] !== '-' && r[key] !== '' && r[key] !== undefined)
+          );
+
+        const detectedToggles: Record<ExportToggleKey, boolean> = {
+          dia: hasValInBlocks('dia'),
+          bc: hasValInBlocks('bc'),
+          ct: hasValInBlocks('ct'),
+          et1: hasValInBlocks('et1'),
+          et2: hasValInBlocks('et2'),
+          et3: hasValInBlocks('et3'),
+          et4: hasValInBlocks('et4'),
+          power: hasValInBlocks('power'),
+          defects: allLoadedSamples.some(s =>
+            Array.isArray(s.enabledLensColumns)
+              ? s.enabledLensColumns.includes('defects')
+              : Boolean(s.defects?.some(d => d.count > 0))
+          ),
+          grades: allLoadedSamples.some(s =>
+            Array.isArray(s.enabledLensColumns)
+              ? s.enabledLensColumns.includes('grain')
+              : Boolean(s.gradeA || s.gradeB || s.gradeC)
+          ),
+        };
+
+        const anyDetected = EXPORT_TOGGLE_OPTIONS.some(opt => detectedToggles[opt.key]);
+        setExportToggles(anyDetected ? detectedToggles : ALL_EXPORT_TOGGLES_ON);
+
         if (blocks.length > 0) {
           const matchInitial = blocks.find(b => b.experimentId === initialExperimentId);
           setActiveExpId(matchInitial ? matchInitial.experimentId : blocks[0].experimentId);
@@ -527,11 +622,68 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     };
   };
 
-  // 動態分配表頭 8 個資訊格之寬度 (精確等分，保證總合 100% 等於 totalCols)
+  // 將 total 格數均勻分配至 parts 個欄位（確保每個欄位 span >= 1 且總和精確等於 total）
+  const distributeGridSpans = (total: number, parts: number) => {
+    const safeParts = Math.max(1, parts);
+    const safeTotal = Math.max(safeParts, total);
+    const base = Math.floor(safeTotal / safeParts);
+    const extra = safeTotal % safeParts;
+    const segments: { start: number; end: number; span: number }[] = [];
+    let curr = 0;
+    for (let i = 0; i < safeParts; i++) {
+      const span = base + (i < extra ? 1 : 0);
+      segments.push({ start: curr, end: curr + span - 1, span });
+      curr += span;
+    }
+    return segments;
+  };
+
+  // 計算每個 Block 在目前勾選項目下的可見欄位與 Grid 對齊配置（確保即使只勾選 1 項，表頭 8 格資訊與下方資料欄也 100% 等寬對齊）
+  const getBlockColumnLayout = (block: ReportBlock) => {
+    const visibleCharCols = EXPORT_CHAR_COLUMNS.filter(c => exportToggles[c.key]);
+    const visibleDefectCols = exportToggles.defects ? block.defectColumns : [];
+    const showGrades = exportToggles.grades;
+
+    const charCount = visibleCharCols.length;
+    const defectCount = visibleDefectCols.length;
+    const gradeCount = showGrades ? 3 : 0;
+    const rawDataCols = 1 + charCount + defectCount + gradeCount; // 1 為「樣品」欄
+    const gridCols = Math.max(8, rawDataCols);
+
+    const dataSegments = distributeGridSpans(gridCols, rawDataCols);
+    const sampleSeg = dataSegments[0];
+    const charSegs = dataSegments.slice(1, 1 + charCount);
+    const defectSegs = dataSegments.slice(1 + charCount, 1 + charCount + defectCount);
+    const gradeSegs = dataSegments.slice(1 + charCount + defectCount);
+
+    const sumSpan = (segs: { span: number }[]) => segs.reduce((s, x) => s + x.span, 0);
+
+    return {
+      visibleCharCols,
+      visibleDefectCols,
+      showGrades,
+      charCount,
+      defectCount,
+      gradeCount,
+      rawDataCols,
+      gridCols,
+      dataSegments,
+      sampleSeg,
+      charSegs,
+      defectSegs,
+      gradeSegs,
+      charGroupSpan: sumSpan(charSegs),
+      defectGroupSpan: sumSpan(defectSegs),
+      gradeGroupSpan: sumSpan(gradeSegs),
+    };
+  };
+
+  // 動態分配表頭 8 個資訊格之寬度 (精確等分，保證總合 100% 等於 totalCols，且 totalCols >= 8)
   const getHeaderSegments = (totalCols: number) => {
-    const labelSpan = totalCols >= 16 ? 2 : 1;
+    const safeCols = Math.max(8, totalCols);
+    const labelSpan = safeCols >= 16 ? 2 : 1;
     const totalLabelCols = labelSpan * 4;
-    const remainingCols = totalCols - totalLabelCols;
+    const remainingCols = safeCols - totalLabelCols;
     
     const baseV = Math.floor(remainingCols / 4);
     const extraV = remainingCols % 4;
@@ -552,24 +704,47 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     return segments;
   };
 
-  // 建立單一 Block 的 Excel 數據與合併儲存格設定
+  // 建立單一 Block 的 Excel 數據與合併儲存格設定（嚴格僅輸出已勾選的檢測項目）
   const buildBlockAoaAndMerges = (block: ReportBlock, startRow: number) => {
     const data: any[][] = [];
     const merges: XLSX.Range[] = [];
 
-    const N = block.defectColumns.length;
-    const totalCols = 1 + 8 + N + 3;
+    const layout = getBlockColumnLayout(block);
+    const {
+      visibleCharCols,
+      visibleDefectCols,
+      showGrades,
+      charCount,
+      defectCount,
+      gradeCount,
+      gridCols,
+      dataSegments,
+      sampleSeg,
+      charSegs,
+      defectSegs,
+      gradeSegs,
+    } = layout;
+
+    const addSegmentMerges = (rowIdx: number, segs: { start: number; end: number; span: number }[]) => {
+      segs.forEach(seg => {
+        if (seg.span > 1) {
+          merges.push({ s: { r: rowIdx, c: seg.start }, e: { r: rowIdx, c: seg.end } });
+        }
+      });
+    };
 
     // 1. 標題列：數據彙整
-    const titleRow = new Array(totalCols).fill('');
+    const titleRow = new Array(gridCols).fill('');
     titleRow[0] = '數據彙整';
     data.push(titleRow);
-    merges.push({ s: { r: startRow, c: 0 }, e: { r: startRow, c: totalCols - 1 } });
+    if (gridCols > 1) {
+      merges.push({ s: { r: startRow, c: 0 }, e: { r: startRow, c: gridCols - 1 } });
+    }
 
     // 2. 表頭第一列 & 第二列
-    const segments = getHeaderSegments(totalCols);
+    const segments = getHeaderSegments(gridCols);
 
-    const r1 = new Array(totalCols).fill('');
+    const r1 = new Array(gridCols).fill('');
     r1[segments[0].start] = '生產批號';
     r1[segments[1].start] = block.batchNumber || '';
     r1[segments[2].start] = '量測日期:';
@@ -579,13 +754,9 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     r1[segments[6].start] = '檢測人員:';
     r1[segments[7].start] = block.operator || '';
     data.push(r1);
+    addSegmentMerges(startRow + 1, segments);
 
-    const r1Idx = startRow + 1;
-    segments.forEach(seg => {
-      merges.push({ s: { r: r1Idx, c: seg.start }, e: { r: r1Idx, c: seg.end } });
-    });
-
-    const r2 = new Array(totalCols).fill('');
+    const r2 = new Array(gridCols).fill('');
     r2[segments[0].start] = '材料名稱/批次';
     r2[segments[1].start] = block.formulationName || '';
     r2[segments[2].start] = '配置時間';
@@ -595,41 +766,61 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     r2[segments[6].start] = '固化能量';
     r2[segments[7].start] = block.curingEnergy || '';
     data.push(r2);
-
-    const r2Idx = startRow + 2;
-    segments.forEach(seg => {
-      merges.push({ s: { r: r2Idx, c: seg.start }, e: { r: r2Idx, c: seg.end } });
-    });
+    addSegmentMerges(startRow + 2, segments);
 
     // 3. 表格大分類表頭 (Row 3):
-    const r3 = new Array(totalCols).fill('');
-    r3[1] = '鏡片特性';
-    r3[9] = '鏡片缺陷';
-    r3[9 + N] = '依出貨標準分級';
+    const r3 = new Array(gridCols).fill('');
+    const r3Idx = startRow + 3;
+    if (sampleSeg.span > 1) {
+      merges.push({ s: { r: r3Idx, c: sampleSeg.start }, e: { r: r3Idx, c: sampleSeg.end } });
+    }
+    if (charCount > 0) {
+      const startC = charSegs[0].start;
+      const endC = charSegs[charSegs.length - 1].end;
+      r3[startC] = '鏡片特性';
+      if (endC > startC) {
+        merges.push({ s: { r: r3Idx, c: startC }, e: { r: r3Idx, c: endC } });
+      }
+    }
+    if (defectCount > 0) {
+      const startC = defectSegs[0].start;
+      const endC = defectSegs[defectSegs.length - 1].end;
+      r3[startC] = '鏡片缺陷';
+      if (endC > startC) {
+        merges.push({ s: { r: r3Idx, c: startC }, e: { r: r3Idx, c: endC } });
+      }
+    }
+    if (gradeCount > 0) {
+      const startC = gradeSegs[0].start;
+      const endC = gradeSegs[gradeSegs.length - 1].end;
+      r3[startC] = '依出貨標準分級';
+      if (endC > startC) {
+        merges.push({ s: { r: r3Idx, c: startC }, e: { r: r3Idx, c: endC } });
+      }
+    }
     data.push(r3);
 
-    const r3Idx = startRow + 3;
-    merges.push({ s: { r: r3Idx, c: 1 }, e: { r: r3Idx, c: 8 } });
-    merges.push({ s: { r: r3Idx, c: 9 }, e: { r: r3Idx, c: 8 + N } });
-    merges.push({ s: { r: r3Idx, c: 9 + N }, e: { r: r3Idx, c: 8 + N + 3 } });
+    // Helper to place data values along dataSegments
+    const buildSegmentedRow = (vals: any[], rowIdx: number) => {
+      const rowArr = new Array(gridCols).fill('');
+      vals.forEach((val, idx) => {
+        const seg = dataSegments[idx];
+        if (seg) {
+          rowArr[seg.start] = val;
+        }
+      });
+      addSegmentMerges(rowIdx, dataSegments);
+      return rowArr;
+    };
 
     // 4. 表格細項表頭 (Row 4):
-    const r4 = [
+    const r4Headers: string[] = [
       '樣品',
-      'DIA\n(mm)',
-      'BC\n(mm)',
-      'CT\n(um)',
-      'ET-1\n(um)',
-      'ET-2\n(um)',
-      'ET-3\n(um)',
-      'ET-4\n(um)',
-      '度數\n(D)',
-      ...block.defectColumns,
-      'A級\n合格片',
-      'B級\n合格片',
-      'C級\n不良片',
+      ...visibleCharCols.map(c => c.excelHeader),
+      ...visibleDefectCols,
+      ...(showGrades ? ['A級\n合格片', 'B級\n合格片', 'C級\n不良片'] : []),
     ];
-    data.push(r4);
+    data.push(buildSegmentedRow(r4Headers, startRow + 4));
 
     // 5. 資料列
     const formatVal = (v: any) => {
@@ -638,47 +829,41 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       return isNaN(num) ? String(v) : Number(num.toFixed(2));
     };
 
-    block.rows.forEach(r => {
-      const defectVals = block.defectColumns.map(dName => formatVal(r.defects?.[dName] ?? 0));
-      data.push([
+    block.rows.forEach((r) => {
+      const rowIdx = startRow + data.length;
+      const vals: any[] = [
         r.sampleCode,
-        formatVal(r.dia),
-        formatVal(r.bc),
-        formatVal(r.ct),
-        formatVal(r.et1),
-        formatVal(r.et2),
-        formatVal(r.et3),
-        formatVal(r.et4),
-        formatVal(r.power),
-        ...defectVals,
-        formatVal(r.gradeA),
-        formatVal(r.gradeB),
-        formatVal(r.gradeC),
-      ]);
+        ...visibleCharCols.map(c => formatVal(r[c.key])),
+        ...visibleDefectCols.map(dName => formatVal(r.defects?.[dName] ?? 0)),
+        ...(showGrades ? [formatVal(r.gradeA), formatVal(r.gradeB), formatVal(r.gradeC)] : []),
+      ];
+      data.push(buildSegmentedRow(vals, rowIdx));
     });
 
     // 6. 平均 / 總計列
     if (includeSummaryRow) {
-      const sum = calculateBlockSummary(block.rows, block.defectColumns);
-      const sumDefects = block.defectColumns.map(dName => sum.defects[dName] ?? 0);
-      data.push([
+      const rowIdx = startRow + data.length;
+      const sum = calculateBlockSummary(block.rows, visibleDefectCols);
+      const sumVals: any[] = [
         sum.sampleCode,
-        sum.dia,
-        sum.bc,
-        sum.ct,
-        sum.et1,
-        sum.et2,
-        sum.et3,
-        sum.et4,
-        sum.power,
-        ...sumDefects,
-        sum.gradeA,
-        sum.gradeB,
-        sum.gradeC,
-      ]);
+        ...visibleCharCols.map(c => sum[c.key]),
+        ...visibleDefectCols.map(dName => sum.defects[dName] ?? 0),
+        ...(showGrades ? [sum.gradeA, sum.gradeB, sum.gradeC] : []),
+      ];
+      data.push(buildSegmentedRow(sumVals, rowIdx));
     }
 
-    return { data, merges, rowCount: data.length, totalCols };
+    // Dynamic Excel column widths matching gridCols
+    const colWidths: { wch: number }[] = new Array(gridCols).fill({ wch: 10 });
+    dataSegments.forEach((seg, idx) => {
+      const targetTotalWch = idx === 0 ? 14 : idx > charCount + defectCount ? 11 : 10;
+      const perGridWch = Math.max(8, Math.ceil(targetTotalWch / seg.span));
+      for (let c = seg.start; c <= seg.end; c++) {
+        colWidths[c] = { wch: perGridWch };
+      }
+    });
+
+    return { data, merges, rowCount: data.length, totalCols: gridCols, colWidths };
   };
 
   // 觸發 Excel 匯出：多筆實驗時彈出視窗讓使用者選擇匯出模式 (滿足用戶需求 2)
@@ -705,18 +890,9 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       if (mode === 'multi-sheet') {
         const usedSheetNames = new Set<string>();
         reportBlocks.forEach((block, idx) => {
-          const { data, merges } = buildBlockAoaAndMerges(block, 0);
+          const { data, merges, colWidths } = buildBlockAoaAndMerges(block, 0);
           const ws = XLSX.utils.aoa_to_sheet(data);
           ws['!merges'] = merges;
-
-          const colWidths = [
-            { wch: 14 },
-            { wch: 9 }, { wch: 9 }, { wch: 9 },
-            { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 9 },
-            { wch: 9 },
-            ...block.defectColumns.map(() => ({ wch: 8 })),
-            { wch: 11 }, { wch: 11 }, { wch: 11 },
-          ];
           ws['!cols'] = colWidths;
 
           let cleanTitle = (block.experimentTitle || block.batchNumber || `實驗_${idx + 1}`)
@@ -738,7 +914,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
         const allData: any[][] = [];
         const allMerges: XLSX.Range[] = [];
         let currentRow = 0;
-        let maxDefects = 0;
+        let widestCols: { wch: number }[] = [];
 
         reportBlocks.forEach((block, idx) => {
           if (idx > 0) {
@@ -746,10 +922,10 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
             allData.push([]);
             currentRow += 2;
           }
-          if (block.defectColumns.length > maxDefects) {
-            maxDefects = block.defectColumns.length;
+          const { data, merges, rowCount, colWidths } = buildBlockAoaAndMerges(block, currentRow);
+          if (colWidths.length > widestCols.length) {
+            widestCols = colWidths;
           }
-          const { data, merges, rowCount } = buildBlockAoaAndMerges(block, currentRow);
           allData.push(...data);
           allMerges.push(...merges);
           currentRow += rowCount;
@@ -757,14 +933,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
         const ws = XLSX.utils.aoa_to_sheet(allData);
         ws['!merges'] = allMerges;
-        ws['!cols'] = [
-          { wch: 14 },
-          { wch: 9 }, { wch: 9 }, { wch: 9 },
-          { wch: 9 }, { wch: 9 }, { wch: 9 }, { wch: 9 },
-          { wch: 9 },
-          ...Array(maxDefects).fill({ wch: 8 }),
-          { wch: 11 }, { wch: 11 }, { wch: 11 }
-        ];
+        ws['!cols'] = widestCols;
         XLSX.utils.book_append_sheet(wb, ws, '數據彙整總表');
       }
 
@@ -781,25 +950,37 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     }
   };
 
-  // 生成純淨 HTML (隔離外部 Tailwind v4 樣式，供 PDF 與列印使用)
+  // 生成純淨 HTML (隔離外部 Tailwind v4 樣式，供 PDF 與列印使用，嚴格僅輸出已勾選項目)
   const generatePureReportHtml = (block: ReportBlock, includeSummary: boolean): string => {
-    const N = block.defectColumns.length;
-    const totalCols = 1 + 8 + N + 3;
-    const segments = getHeaderSegments(totalCols);
-    const sum = includeSummary ? calculateBlockSummary(block.rows, block.defectColumns) : null;
+    const layout = getBlockColumnLayout(block);
+    const {
+      visibleCharCols,
+      visibleDefectCols,
+      showGrades,
+      gridCols,
+      sampleSeg,
+      charSegs,
+      defectSegs,
+      gradeSegs,
+      charGroupSpan,
+      defectGroupSpan,
+      gradeGroupSpan,
+    } = layout;
+    const segments = getHeaderSegments(gridCols);
+    const sum = includeSummary ? calculateBlockSummary(block.rows, visibleDefectCols) : null;
 
     return `
       <div style="font-family: Arial, 'Microsoft JhengHei', '微軟正黑體', sans-serif; font-size: 11px; color: #000000; background: #ffffff; width: 100%; max-width: 1180px; margin: 0 auto; box-sizing: border-box;">
         <table style="width: 100%; border-collapse: collapse; border: 2px solid #000000; text-align: center; font-size: 11px; table-layout: auto;">
           <tbody>
-            <!-- 大標題數據彙整：粗外框線 (2px 全面粗框線，滿足用戶需求 1) -->
+            <!-- 大標題數據彙整：粗外框線 -->
             <tr>
-              <td colspan="${totalCols}" style="border: 2px solid #000000 !important; padding: 5px 0; font-size: 16px; font-weight: bold; letter-spacing: 6px; font-family: 'Microsoft JhengHei', '微軟正黑體', Arial, sans-serif; background: #ffffff; text-align: center; vertical-align: middle; line-height: 1.2;">
+              <td colspan="${gridCols}" style="border: 2px solid #000000 !important; padding: 5px 0; font-size: 16px; font-weight: bold; letter-spacing: 6px; font-family: 'Microsoft JhengHei', '微軟正黑體', Arial, sans-serif; background: #ffffff; text-align: center; vertical-align: middle; line-height: 1.2;">
                 數 據 彙 整
               </td>
             </tr>
 
-            <!-- 表頭第一列 (垂直及水平置中，滿足用戶需求 2) -->
+            <!-- 表頭第一列 -->
             <tr>
               <td colspan="${segments[0].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">生產批號</td>
               <td colspan="${segments[1].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; font-weight: bold; line-height: 1.2;">${block.batchNumber || ''}</td>
@@ -811,7 +992,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               <td colspan="${segments[7].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.operator || ''}</td>
             </tr>
 
-            <!-- 表頭第二列 (垂直及水平置中，滿足用戶需求 2) -->
+            <!-- 表頭第二列 -->
             <tr>
               <td colspan="${segments[0].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">材料名稱/批次</td>
               <td colspan="${segments[1].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.formulationName || ''}</td>
@@ -823,70 +1004,55 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               <td colspan="${segments[7].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.curingEnergy || ''}</td>
             </tr>
 
-            <!-- 大分類標題 (Row 3: 粗框線分隔) -->
+            <!-- 大分類標題 (Row 3) -->
             <tr style="border-top: 2px solid #000000;">
-              <th style="border: 1px solid #000000; background: #ffffff; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;"></th>
-              <th colspan="8" style="border: 1px solid #000000; font-weight: bold; background: #ffffff; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">鏡 片 特 性</th>
-              <th colspan="${N}" style="border: 1px solid #000000; font-weight: bold; background: #ffffff; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">鏡 片 缺 陷</th>
-              <th colspan="3" style="border: 1px solid #000000; font-weight: bold; background: #d8b4fe; color: #3b0764; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">依出貨標準分級</th>
+              <th colspan="${sampleSeg.span}" style="border: 1px solid #000000; background: #ffffff; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;"></th>
+              ${charGroupSpan > 0 ? `<th colspan="${charGroupSpan}" style="border: 1px solid #000000; font-weight: bold; background: #ffffff; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">鏡 片 特 性</th>` : ''}
+              ${defectGroupSpan > 0 ? `<th colspan="${defectGroupSpan}" style="border: 1px solid #000000; font-weight: bold; background: #ffffff; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">鏡 片 缺 陷</th>` : ''}
+              ${gradeGroupSpan > 0 ? `<th colspan="${gradeGroupSpan}" style="border: 1px solid #000000; font-weight: bold; background: #d8b4fe; color: #3b0764; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">依出貨標準分級</th>` : ''}
             </tr>
 
-            <!-- 欄位細稱 (Row 4: DIA跟BC顯示單位 mm，垂直與水平置中) -->
+            <!-- 欄位細稱 (Row 4) -->
             <tr style="background: #ffffff; font-weight: bold;">
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">樣品</th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">DIA<br><span style="font-size: 9px; font-weight: normal;">(mm)</span></th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">BC<br><span style="font-size: 9px; font-weight: normal;">(mm)</span></th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">CT<br><span style="font-size: 9px; font-weight: normal;">(um)</span></th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">ET-1<br><span style="font-size: 9px; font-weight: normal;">(um)</span></th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">ET-2<br><span style="font-size: 9px; font-weight: normal;">(um)</span></th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">ET-3<br><span style="font-size: 9px; font-weight: normal;">(um)</span></th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">ET-4<br><span style="font-size: 9px; font-weight: normal;">(um)</span></th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">度數<br><span style="font-size: 9px; font-weight: normal;">(D)</span></th>
-              ${block.defectColumns.map(d => `<th style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">${d}</th>`).join('')}
-              <th style="border: 1px solid #000000; padding: 2px 2px; background: #ede9fe; color: #3b0764; text-align: center; vertical-align: middle; line-height: 1.15;">A級<br>合格片</th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; background: #ede9fe; color: #3b0764; text-align: center; vertical-align: middle; line-height: 1.15;">B級<br>合格片</th>
-              <th style="border: 1px solid #000000; padding: 2px 2px; background: #ede9fe; color: #3b0764; text-align: center; vertical-align: middle; line-height: 1.15;">C級<br>不良片</th>
+              <th colspan="${sampleSeg.span}" style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">樣品</th>
+              ${visibleCharCols.map((c, idx) => `<th colspan="${charSegs[idx].span}" style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">${c.label}<br><span style="font-size: 9px; font-weight: normal;">${c.unit}</span></th>`).join('')}
+              ${visibleDefectCols.map((d, idx) => `<th colspan="${defectSegs[idx].span}" style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">${d}</th>`).join('')}
+              ${showGrades ? `
+                <th colspan="${gradeSegs[0].span}" style="border: 1px solid #000000; padding: 2px 2px; background: #ede9fe; color: #3b0764; text-align: center; vertical-align: middle; line-height: 1.15;">A級<br>合格片</th>
+                <th colspan="${gradeSegs[1].span}" style="border: 1px solid #000000; padding: 2px 2px; background: #ede9fe; color: #3b0764; text-align: center; vertical-align: middle; line-height: 1.15;">B級<br>合格片</th>
+                <th colspan="${gradeSegs[2].span}" style="border: 1px solid #000000; padding: 2px 2px; background: #ede9fe; color: #3b0764; text-align: center; vertical-align: middle; line-height: 1.15;">C級<br>不良片</th>
+              ` : ''}
             </tr>
 
-            <!-- 資料列 (垂直及水平置中，滿足用戶需求 2) -->
+            <!-- 資料列 -->
             ${block.rows.map((r, idx) => {
               const rowBg = idx % 2 === 1 ? '#f8fafc' : '#ffffff';
               const purpleBg = idx % 2 === 1 ? '#e9d5ff' : '#ede9fe';
               return `
                 <tr style="background: ${rowBg};">
-                  <td style="border: 1px solid #000000; font-weight: bold; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.sampleCode || ''}</td>
-                  <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.dia ?? '-'}</td>
-                  <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.bc ?? '-'}</td>
-                  <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.ct ?? '-'}</td>
-                  <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.et1 ?? '-'}</td>
-                  <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.et2 ?? '-'}</td>
-                  <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.et3 ?? '-'}</td>
-                  <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.et4 ?? '-'}</td>
-                  <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.power ?? '-'}</td>
-                  ${block.defectColumns.map(d => `<td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.defects[d] ?? 0}</td>`).join('')}
-                  <td style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeA ?? 0}</td>
-                  <td style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #1d4ed8; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeB ?? 0}</td>
-                  <td style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #b91c1c; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeC ?? 0}</td>
+                  <td colspan="${sampleSeg.span}" style="border: 1px solid #000000; font-weight: bold; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.sampleCode || ''}</td>
+                  ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r[c.key] ?? '-'}</td>`).join('')}
+                  ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.defects[d] ?? 0}</td>`).join('')}
+                  ${showGrades ? `
+                    <td colspan="${gradeSegs[0].span}" style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeA ?? 0}</td>
+                    <td colspan="${gradeSegs[1].span}" style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #1d4ed8; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeB ?? 0}</td>
+                    <td colspan="${gradeSegs[2].span}" style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #b91c1c; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeC ?? 0}</td>
+                  ` : ''}
                 </tr>
               `;
             }).join('')}
 
-            <!-- 合計列 (垂直及水平置中，滿足用戶需求 2) -->
+            <!-- 合計列 -->
             ${sum ? `
               <tr style="background: #fef3c7; font-weight: bold; border-top: 2px solid #000000; border-bottom: 2px solid #000000;">
-                <td style="border: 1px solid #000000; color: #78350f; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.sampleCode}</td>
-                <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.dia}</td>
-                <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.bc}</td>
-                <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.ct}</td>
-                <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.et1}</td>
-                <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.et2}</td>
-                <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.et3}</td>
-                <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.et4}</td>
-                <td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.power}</td>
-                ${block.defectColumns.map(d => `<td style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.defects[d] ?? 0}</td>`).join('')}
-                <td style="border: 1px solid #000000; background: #ddd6fe; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeA}</td>
-                <td style="border: 1px solid #000000; background: #ddd6fe; color: #1d4ed8; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeB}</td>
-                <td style="border: 1px solid #000000; background: #ddd6fe; color: #b91c1c; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeC}</td>
+                <td colspan="${sampleSeg.span}" style="border: 1px solid #000000; color: #78350f; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.sampleCode}</td>
+                ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum[c.key]}</td>`).join('')}
+                ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.defects[d] ?? 0}</td>`).join('')}
+                ${showGrades ? `
+                  <td colspan="${gradeSegs[0].span}" style="border: 1px solid #000000; background: #ddd6fe; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeA}</td>
+                  <td colspan="${gradeSegs[1].span}" style="border: 1px solid #000000; background: #ddd6fe; color: #1d4ed8; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeB}</td>
+                  <td colspan="${gradeSegs[2].span}" style="border: 1px solid #000000; background: #ddd6fe; color: #b91c1c; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeC}</td>
+                ` : ''}
               </tr>
             ` : ''}
           </tbody>
@@ -1253,6 +1419,82 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
           </div>
         </div>
 
+        {/* 輸出檢測項目勾選工具列 (未勾選項目不顯示且不匯出至 Excel / PDF / 列印) */}
+        <div className="px-5 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 print:hidden shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-bold text-slate-700 mr-1 flex items-center gap-1">
+              <Settings2 className="w-3.5 h-3.5 text-brand-600" />
+              輸出檢測項目 (未勾選不顯示及輸出):
+            </span>
+            {EXPORT_TOGGLE_OPTIONS.map((opt) => {
+              const checked = exportToggles[opt.key];
+              return (
+                <label
+                  key={opt.key}
+                  className={cn(
+                    "inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border transition-all cursor-pointer select-none",
+                    checked
+                      ? "bg-brand-50/70 border-brand-300 text-brand-700 shadow-2xs"
+                      : "bg-slate-50 border-slate-200 text-slate-400 hover:text-slate-600"
+                  )}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => handleToggleExportItem(opt.key)}
+                    className="w-3.5 h-3.5 rounded text-brand-600 focus:ring-0 cursor-pointer"
+                  />
+                  <span>{opt.label}</span>
+                </label>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setExportToggles(ALL_EXPORT_TOGGLES_ON)}
+              className="text-brand-600 font-bold hover:underline cursor-pointer"
+            >
+              全選項目
+            </button>
+            <span className="text-slate-300">|</span>
+            <button
+              type="button"
+              onClick={() => {
+                const hasVal = (key: ExportCharKey) =>
+                  reportBlocks.some(b =>
+                    b.rows.some(r => r[key] !== '-' && r[key] !== '' && r[key] !== undefined)
+                  );
+                const next: Record<ExportToggleKey, boolean> = {
+                  dia: hasVal('dia'),
+                  bc: hasVal('bc'),
+                  ct: hasVal('ct'),
+                  et1: hasVal('et1'),
+                  et2: hasVal('et2'),
+                  et3: hasVal('et3'),
+                  et4: hasVal('et4'),
+                  power: hasVal('power'),
+                  defects: reportBlocks.some(b =>
+                    b.rows.some(r => Object.values(r.defects || {}).some(v => Number(v) > 0))
+                  ),
+                  grades: reportBlocks.some(b =>
+                    b.rows.some(r => Number(r.gradeA) > 0 || Number(r.gradeB) > 0 || Number(r.gradeC) > 0)
+                  ),
+                };
+                if (EXPORT_TOGGLE_OPTIONS.some(o => next[o.key])) {
+                  setExportToggles(next);
+                } else {
+                  toast.info('目前報表中尚無有效數值，已維持現有勾選');
+                }
+              }}
+              className="text-slate-500 hover:text-slate-800 font-medium hover:underline cursor-pointer"
+            >
+              僅勾選有數據項
+            </button>
+          </div>
+        </div>
+
         {/* Experiment Navigation Tabs (多筆實驗時顯示) */}
         {reportBlocks.length > 1 && (
           <div className="px-5 py-2 bg-slate-100/70 border-b border-slate-200 flex items-center justify-between gap-3 overflow-x-auto print:hidden shrink-0">
@@ -1315,8 +1557,21 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
             </div>
           ) : (
             (previewAllStacked ? reportBlocks : [activeBlock]).map((block, bIdx) => {
-              const N = block.defectColumns.length;
-              const totalCols = 1 + 8 + N + 3;
+              const layout = getBlockColumnLayout(block);
+              const {
+                visibleCharCols,
+                visibleDefectCols,
+                showGrades,
+                gridCols,
+                sampleSeg,
+                charSegs,
+                defectSegs,
+                gradeSegs,
+                charGroupSpan,
+                defectGroupSpan,
+                gradeGroupSpan,
+              } = layout;
+              const totalCols = gridCols;
               const segments = getHeaderSegments(totalCols);
 
               return (
@@ -1639,27 +1894,37 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
                         {/* 大分類表頭 (Row 3) */}
                         <tr className="border-b border-slate-900 h-6">
-                          <th className="border-r border-slate-900 bg-white"></th>
-                          <th colSpan={8} className="border-r border-slate-900 font-bold bg-white text-slate-900 text-[11px]">鏡 片 特 性</th>
-                          <th colSpan={N} className="border-r border-slate-900 font-bold bg-white text-slate-900 text-[11px]">鏡 片 缺 陷</th>
-                          <th colSpan={3} className="font-bold bg-[#d8b4fe] text-purple-950 text-[11px]">依出貨標準分級</th>
+                          <th colSpan={sampleSeg.span} className="border-r border-slate-900 bg-white"></th>
+                          {charGroupSpan > 0 && (
+                            <th colSpan={charGroupSpan} className="border-r border-slate-900 font-bold bg-white text-slate-900 text-[11px]">
+                              鏡 片 特 性
+                            </th>
+                          )}
+                          {defectGroupSpan > 0 && (
+                            <th colSpan={defectGroupSpan} className="border-r border-slate-900 font-bold bg-white text-slate-900 text-[11px]">
+                              鏡 片 缺 陷
+                            </th>
+                          )}
+                          {gradeGroupSpan > 0 && (
+                            <th colSpan={gradeGroupSpan} className="font-bold bg-[#d8b4fe] text-purple-950 text-[11px]">
+                              依出貨標準分級
+                            </th>
+                          )}
                         </tr>
 
-                        {/* 欄位細稱 (Row 4: DIA跟BC顯示單位 mm，滿足用戶需求 1) */}
+                        {/* 欄位細稱 (Row 4: 僅顯示已勾選之項目) */}
                         <tr className="border-b border-slate-900 h-9 bg-white font-medium text-slate-900 text-[11px]">
-                          <th className="border-r border-slate-900 px-1 font-bold">樣品</th>
-                          <th className="border-r border-slate-900 px-1 leading-tight">DIA<br/><span className="text-[9px] text-slate-500 font-normal">(mm)</span></th>
-                          <th className="border-r border-slate-900 px-1 leading-tight">BC<br/><span className="text-[9px] text-slate-500 font-normal">(mm)</span></th>
-                          <th className="border-r border-slate-900 px-1 leading-tight">CT<br/><span className="text-[9px] text-slate-500 font-normal">(um)</span></th>
-                          <th className="border-r border-slate-900 px-1 leading-tight">ET-1<br/><span className="text-[9px] text-slate-500 font-normal">(um)</span></th>
-                          <th className="border-r border-slate-900 px-1 leading-tight">ET-2<br/><span className="text-[9px] text-slate-500 font-normal">(um)</span></th>
-                          <th className="border-r border-slate-900 px-1 leading-tight">ET-3<br/><span className="text-[9px] text-slate-500 font-normal">(um)</span></th>
-                          <th className="border-r border-slate-900 px-1 leading-tight">ET-4<br/><span className="text-[9px] text-slate-500 font-normal">(um)</span></th>
-                          <th className="border-r border-slate-900 px-1 leading-tight">度數<br/><span className="text-[9px] text-slate-500 font-normal">(D)</span></th>
+                          <th colSpan={sampleSeg.span} className="border-r border-slate-900 px-1 font-bold">樣品</th>
+                          {visibleCharCols.map((c, cIdx) => (
+                            <th key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-1 leading-tight">
+                              {c.label}<br/><span className="text-[9px] text-slate-500 font-normal">{c.unit}</span>
+                            </th>
+                          ))}
                           
-                          {block.defectColumns.map((defName) => (
+                          {visibleDefectCols.map((defName, dIdx) => (
                             <th 
-                              key={defName} 
+                              key={defName}
+                              colSpan={defectSegs[dIdx].span}
                               className="border-r border-slate-900 px-0.5 group/th relative font-medium"
                             >
                               <span className="truncate block px-1" title={defName}>{defName}</span>
@@ -1676,9 +1941,13 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                             </th>
                           ))}
 
-                          <th className="border-r border-slate-900 px-1 bg-[#ede9fe] text-purple-950 font-bold leading-tight">A級<br/>合格片</th>
-                          <th className="border-r border-slate-900 px-1 bg-[#ede9fe] text-purple-950 font-bold leading-tight">B級<br/>合格片</th>
-                          <th className="px-1 bg-[#ede9fe] text-purple-950 font-bold leading-tight">C級<br/>不良片</th>
+                          {showGrades && (
+                            <>
+                              <th colSpan={gradeSegs[0].span} className="border-r border-slate-900 px-1 bg-[#ede9fe] text-purple-950 font-bold leading-tight">A級<br/>合格片</th>
+                              <th colSpan={gradeSegs[1].span} className="border-r border-slate-900 px-1 bg-[#ede9fe] text-purple-950 font-bold leading-tight">B級<br/>合格片</th>
+                              <th colSpan={gradeSegs[2].span} className="px-1 bg-[#ede9fe] text-purple-950 font-bold leading-tight">C級<br/>不良片</th>
+                            </>
+                          )}
                         </tr>
 
                         {/* 資料列 (Rows 5+) */}
@@ -1692,7 +1961,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                                 isZebra ? "bg-slate-100" : "bg-white"
                               )}
                             >
-                              <td className="border-r border-slate-900 px-1 font-bold relative">
+                              <td colSpan={sampleSeg.span} className="border-r border-slate-900 px-1 font-bold relative">
                                 <input
                                   type="text"
                                   value={row.sampleCode}
@@ -1711,74 +1980,20 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                                 )}
                               </td>
 
-                              <td className="border-r border-slate-900 px-0.5 font-mono">
-                                <input
-                                  type="text"
-                                  value={row.dia}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'dia', e.target.value)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
-                                />
-                              </td>
-                              <td className="border-r border-slate-900 px-0.5 font-mono">
-                                <input
-                                  type="text"
-                                  value={row.bc}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'bc', e.target.value)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
-                                />
-                              </td>
-                              <td className="border-r border-slate-900 px-0.5 font-mono">
-                                <input
-                                  type="text"
-                                  value={row.ct}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'ct', e.target.value)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
-                                />
-                              </td>
-                              <td className="border-r border-slate-900 px-0.5 font-mono">
-                                <input
-                                  type="text"
-                                  value={row.et1}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'et1', e.target.value)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
-                                />
-                              </td>
-                              <td className="border-r border-slate-900 px-0.5 font-mono">
-                                <input
-                                  type="text"
-                                  value={row.et2}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'et2', e.target.value)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
-                                />
-                              </td>
-                              <td className="border-r border-slate-900 px-0.5 font-mono">
-                                <input
-                                  type="text"
-                                  value={row.et3}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'et3', e.target.value)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
-                                />
-                              </td>
-                              <td className="border-r border-slate-900 px-0.5 font-mono">
-                                <input
-                                  type="text"
-                                  value={row.et4}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'et4', e.target.value)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
-                                />
-                              </td>
-                              <td className="border-r border-slate-900 px-0.5 font-mono">
-                                <input
-                                  type="text"
-                                  value={row.power}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'power', e.target.value)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
-                                />
-                              </td>
+                              {visibleCharCols.map((c, cIdx) => (
+                                <td key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-0.5 font-mono">
+                                  <input
+                                    type="text"
+                                    value={row[c.key]}
+                                    onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, c.key, e.target.value)}
+                                    className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
+                                  />
+                                </td>
+                              ))}
 
                               {/* 缺陷數據 */}
-                              {block.defectColumns.map((defName) => (
-                                <td key={defName} className="border-r border-slate-900 px-0.5 font-mono">
+                              {visibleDefectCols.map((defName, dIdx) => (
+                                <td key={defName} colSpan={defectSegs[dIdx].span} className="border-r border-slate-900 px-0.5 font-mono">
                                   <input
                                     type="number"
                                     min="0"
@@ -1790,63 +2005,68 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                               ))}
 
                               {/* 出貨分級 */}
-                              <td className={cn("border-r border-slate-900 px-0.5 font-bold font-mono", isZebra ? "bg-purple-100/80" : "bg-purple-50")}>
-                                <input
-                                  type="number"
-                                  min="0"
-                                  value={row.gradeA}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'gradeA', parseInt(e.target.value) || 0)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-emerald-800 font-bold text-[11px]"
-                                />
-                              </td>
-                              <td className={cn("border-r border-slate-900 px-0.5 font-bold font-mono", isZebra ? "bg-purple-100/80" : "bg-purple-50")}>
-                                <input
-                                  type="number"
-                                  min="0"
-                                  value={row.gradeB}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'gradeB', parseInt(e.target.value) || 0)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-blue-800 font-bold text-[11px]"
-                                />
-                              </td>
-                              <td className={cn("px-0.5 font-bold font-mono", isZebra ? "bg-purple-100/80" : "bg-purple-50")}>
-                                <input
-                                  type="number"
-                                  min="0"
-                                  value={row.gradeC}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'gradeC', parseInt(e.target.value) || 0)}
-                                  className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-rose-800 font-bold text-[11px]"
-                                />
-                              </td>
+                              {showGrades && (
+                                <>
+                                  <td colSpan={gradeSegs[0].span} className={cn("border-r border-slate-900 px-0.5 font-bold font-mono", isZebra ? "bg-purple-100/80" : "bg-purple-50")}>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      value={row.gradeA}
+                                      onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'gradeA', parseInt(e.target.value) || 0)}
+                                      className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-emerald-800 font-bold text-[11px]"
+                                    />
+                                  </td>
+                                  <td colSpan={gradeSegs[1].span} className={cn("border-r border-slate-900 px-0.5 font-bold font-mono", isZebra ? "bg-purple-100/80" : "bg-purple-50")}>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      value={row.gradeB}
+                                      onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'gradeB', parseInt(e.target.value) || 0)}
+                                      className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-blue-800 font-bold text-[11px]"
+                                    />
+                                  </td>
+                                  <td colSpan={gradeSegs[2].span} className={cn("px-0.5 font-bold font-mono", isZebra ? "bg-purple-100/80" : "bg-purple-50")}>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      value={row.gradeC}
+                                      onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'gradeC', parseInt(e.target.value) || 0)}
+                                      className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-rose-800 font-bold text-[11px]"
+                                    />
+                                  </td>
+                                </>
+                              )}
                             </tr>
                           );
                         })}
 
                         {/* 平均 / 總計列 */}
                         {includeSummaryRow && (() => {
-                          const sum = calculateBlockSummary(block.rows, block.defectColumns);
+                          const sum = calculateBlockSummary(block.rows, visibleDefectCols);
                           return (
                             <tr className="h-8 bg-amber-50/80 font-bold text-slate-800 border-t-2 border-slate-900">
-                              <td className="border-r border-slate-900 px-1 text-center font-bold text-[11px] text-amber-900">
+                              <td colSpan={sampleSeg.span} className="border-r border-slate-900 px-1 text-center font-bold text-[11px] text-amber-900">
                                 {sum.sampleCode}
                               </td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-[11px]">{sum.dia}</td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-[11px]">{sum.bc}</td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-[11px]">{sum.ct}</td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-[11px]">{sum.et1}</td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-[11px]">{sum.et2}</td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-[11px]">{sum.et3}</td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-[11px]">{sum.et4}</td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-[11px]">{sum.power}</td>
+                              {visibleCharCols.map((c, cIdx) => (
+                                <td key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-1 font-mono text-[11px]">
+                                  {sum[c.key]}
+                                </td>
+                              ))}
                               
-                              {block.defectColumns.map((defName) => (
-                                <td key={defName} className="border-r border-slate-900 px-1 font-mono text-slate-800 text-[11px]">
+                              {visibleDefectCols.map((defName, dIdx) => (
+                                <td key={defName} colSpan={defectSegs[dIdx].span} className="border-r border-slate-900 px-1 font-mono text-slate-800 text-[11px]">
                                   {sum.defects[defName]}
                                 </td>
                               ))}
 
-                              <td className="border-r border-slate-900 px-1 font-mono text-emerald-800 bg-purple-100 text-[11px]">{sum.gradeA}</td>
-                              <td className="border-r border-slate-900 px-1 font-mono text-blue-800 bg-purple-100 text-[11px]">{sum.gradeB}</td>
-                              <td className="px-1 font-mono text-rose-800 bg-purple-100 text-[11px]">{sum.gradeC}</td>
+                              {showGrades && (
+                                <>
+                                  <td colSpan={gradeSegs[0].span} className="border-r border-slate-900 px-1 font-mono text-emerald-800 bg-purple-100 text-[11px]">{sum.gradeA}</td>
+                                  <td colSpan={gradeSegs[1].span} className="border-r border-slate-900 px-1 font-mono text-blue-800 bg-purple-100 text-[11px]">{sum.gradeB}</td>
+                                  <td colSpan={gradeSegs[2].span} className="px-1 font-mono text-rose-800 bg-purple-100 text-[11px]">{sum.gradeC}</td>
+                                </>
+                              )}
                             </tr>
                           );
                         })()}

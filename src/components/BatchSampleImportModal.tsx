@@ -1120,6 +1120,11 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
     setProgressText(`正在將此批 ${enabledRows.length} 片鏡片數據統整寫入樣品卡片「${finalSampleCode}」...`);
 
     try {
+      // Target Sample ID (either update existing or create new)
+      const sampleId = targetSampleOption !== 'new' 
+        ? targetSampleOption 
+        : `s_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+
       const newItemsToCreate: TestItem[] = [];
       const getOrCreateTestItem = (name: string, unit: string, aliases: string[] = []) => {
         const searchNames = [name, ...aliases].map(s => s.toLowerCase());
@@ -1136,23 +1141,14 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
         return found;
       };
 
-      const itemDIA = getOrCreateTestItem('DIA', 'mm');
-      const itemBC = getOrCreateTestItem('BC', 'mm');
-      const itemCT = getOrCreateTestItem('CT', 'μm');
-      const itemET1 = getOrCreateTestItem('ET-1', 'μm');
-      const itemET2 = getOrCreateTestItem('ET-2', 'μm');
-      const itemET3 = getOrCreateTestItem('ET-3', 'μm');
-      const itemET4 = getOrCreateTestItem('ET-4', 'μm');
-      const itemFC = getOrCreateTestItem('FC (屈光度)', 'D', ['FC', '屈光度', 'FC (屈光度)', '焦距', '度數']);
-
-      // Target Sample ID (either update existing or create new)
-      const sampleId = targetSampleOption !== 'new' 
-        ? targetSampleOption 
-        : `s_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
-
-      // Aggregate all lens measurements into rawValues & mean for each TestItem
+      // Aggregate all lens measurements into rawValues & mean for each checked TestItem
       const results: TestResult[] = [];
-      const calculateTestResult = (testItem: TestItem, valKey: MeasColKey) => {
+      const calculateTestResult = (
+        valKey: MeasColKey,
+        name: string,
+        unit: string,
+        aliases: string[] = []
+      ) => {
         if (!columnToggles[valKey]) return;
 
         const validVals: number[] = [];
@@ -1164,6 +1160,8 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
         });
 
         if (validVals.length === 0) return;
+
+        const testItem = getOrCreateTestItem(name, unit, aliases);
 
         const sum = validVals.reduce((acc, v) => acc + v, 0);
         const mean = Number((sum / validVals.length).toFixed(3));
@@ -1195,14 +1193,14 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
         });
       };
 
-      calculateTestResult(itemDIA, 'dia');
-      calculateTestResult(itemBC, 'bc');
-      calculateTestResult(itemCT, 'ct');
-      calculateTestResult(itemET1, 'et1');
-      calculateTestResult(itemET2, 'et2');
-      calculateTestResult(itemET3, 'et3');
-      calculateTestResult(itemET4, 'et4');
-      calculateTestResult(itemFC, 'fc');
+      calculateTestResult('dia', 'DIA', 'mm');
+      calculateTestResult('bc', 'BC', 'mm');
+      calculateTestResult('ct', 'CT', 'μm');
+      calculateTestResult('et1', 'ET-1', 'μm');
+      calculateTestResult('et2', 'ET-2', 'μm');
+      calculateTestResult('et3', 'ET-3', 'μm');
+      calculateTestResult('et4', 'ET-4', 'μm');
+      calculateTestResult('fc', 'FC (屈光度)', 'D', ['FC', '屈光度', 'FC (屈光度)', '焦距', '度數']);
 
       // Aggregate Defect Statistics across all lenses in this batch
       const defects: LensDefect[] = [];
@@ -1271,12 +1269,12 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
       };
 
       await onSaveBatch(singleBatchSample, newItemsToCreate.length > 0 ? newItemsToCreate : undefined);
+      setIsProcessing(false);
       onClose();
     } catch (err) {
       console.error('Batch save error:', err);
-      alert('建立樣品卡片寫入資料庫失敗，請檢查網路連線或數據格式');
-    } finally {
       setIsProcessing(false);
+      alert('建立樣品卡片寫入資料庫失敗，請檢查網路連線或數據格式');
     }
   };
 
@@ -1749,14 +1747,16 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                   </span>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                   {/* Target Card Option */}
-                  <div>
-                    <label className="text-slate-500 font-bold block mb-1">目標樣品卡片</label>
+                  <div className="flex flex-col justify-end">
+                    <label className="text-slate-500 font-bold block mb-1 whitespace-nowrap">
+                      目標樣品卡片
+                    </label>
                     <select
                       value={targetSampleOption}
                       onChange={(e) => handleTargetSampleChange(e.target.value)}
-                      className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-bold text-slate-800 focus:bg-white focus:border-brand-500"
+                      className="w-full h-[34px] px-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-bold text-slate-800 focus:bg-white focus:border-brand-500"
                     >
                       <option value="new">＋ 建立新卡片</option>
                       {existingSamples.map(s => (
@@ -1768,8 +1768,8 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                   </div>
 
                   {/* Sample Code */}
-                  <div>
-                    <label className="text-slate-500 font-bold block mb-1">
+                  <div className="flex flex-col justify-end">
+                    <label className="text-slate-500 font-bold block mb-1 whitespace-nowrap">
                       樣品編號 <span className="text-rose-500">*</span>
                     </label>
                     <input
@@ -1777,13 +1777,13 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                       value={sampleCode}
                       onChange={(e) => setSampleCode(e.target.value)}
                       placeholder="例如: SMP-001"
-                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-bold text-slate-900 focus:bg-white focus:border-brand-500"
+                      className="w-full h-[34px] px-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-bold text-slate-900 focus:bg-white focus:border-brand-500"
                     />
                   </div>
 
                   {/* Batch Number */}
-                  <div>
-                    <label className="text-slate-500 font-bold block mb-1">
+                  <div className="flex flex-col justify-end">
+                    <label className="text-slate-500 font-bold block mb-1 whitespace-nowrap">
                       統一批次編號 <span className="text-rose-500">*</span>
                     </label>
                     <input
@@ -1791,50 +1791,60 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                       value={batchNumber}
                       onChange={(e) => setBatchNumber(e.target.value)}
                       placeholder="例如: 20260625"
-                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-indigo-200 rounded-lg outline-none font-bold text-indigo-900 focus:bg-white focus:border-indigo-500 ring-1 ring-indigo-50"
+                      className="w-full h-[34px] px-2.5 bg-slate-50 border border-indigo-200 rounded-lg outline-none font-bold text-indigo-900 focus:bg-white focus:border-indigo-500 ring-1 ring-indigo-50"
                     />
                   </div>
 
                   {/* Formulation Name */}
-                  <div>
-                    <label className="text-slate-500 font-bold block mb-1">配方名稱</label>
+                  <div className="flex flex-col justify-end">
+                    <label className="text-slate-500 font-bold block mb-1 whitespace-nowrap">
+                      配方名稱
+                    </label>
                     <input
                       type="text"
                       value={formulationName}
                       onChange={(e) => setFormulationName(e.target.value)}
                       placeholder="帶入實驗配方"
-                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium focus:bg-white focus:border-brand-500"
+                      className="w-full h-[34px] px-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium focus:bg-white focus:border-brand-500"
                     />
                   </div>
 
                   {/* Mold Batch */}
-                  <div>
-                    <label className="text-slate-500 font-bold block mb-1">模具批號</label>
+                  <div className="flex flex-col justify-end sm:col-span-2">
+                    <label className="text-slate-500 font-bold block mb-1 whitespace-nowrap">
+                      模具批號
+                    </label>
                     <input
                       type="text"
                       value={moldBatchNumber}
                       onChange={(e) => setMoldBatchNumber(e.target.value)}
                       placeholder="輸入模具批號"
-                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium focus:bg-white focus:border-brand-500"
+                      className="w-full h-[34px] px-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium focus:bg-white focus:border-brand-500"
                     />
                   </div>
 
                   {/* Experiment / Measurement Date (linked with other cards) */}
-                  <div>
-                    <label className="text-slate-500 font-bold block mb-1" title="預設與其他樣品卡片及實驗日期連動">
+                  <div className="flex flex-col justify-end">
+                    <label
+                      className="text-slate-500 font-bold block mb-1 whitespace-nowrap"
+                      title="預設與其他樣品卡片及實驗日期連動"
+                    >
                       實驗日期
                     </label>
                     <input
                       type="date"
                       value={dateStr}
                       onChange={(e) => setDateStr(e.target.value)}
-                      className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium text-slate-800 focus:bg-white focus:border-brand-500"
+                      className="w-full h-[34px] px-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium text-slate-800 focus:bg-white focus:border-brand-500"
                     />
                   </div>
 
                   {/* Experiment Operator (linked with Experiment Header) */}
-                  <div>
-                    <label className="text-slate-500 font-bold block mb-1" title="與實驗標題的實驗人員雙向連動">
+                  <div className="flex flex-col justify-end">
+                    <label
+                      className="text-slate-500 font-bold block mb-1 whitespace-nowrap"
+                      title="與實驗標題的實驗人員雙向連動"
+                    >
                       實驗人員
                     </label>
                     <input
@@ -1842,7 +1852,7 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                       value={operator}
                       onChange={(e) => setOperator(e.target.value)}
                       placeholder="與實驗標題連動"
-                      className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium text-slate-800 focus:bg-white focus:border-brand-500"
+                      className="w-full h-[34px] px-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium text-slate-800 focus:bg-white focus:border-brand-500"
                     />
                   </div>
                 </div>

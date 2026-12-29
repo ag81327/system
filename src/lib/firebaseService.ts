@@ -66,7 +66,12 @@ export const saveDocument = async <T extends { id?: string }>(path: string, data
     
     const cleanData = deepClean(data);
 
-    await setDoc(docRef, { ...cleanData, id }, { merge: true });
+    // Firestore setDoc queues into its local mutation buffer synchronously;
+    // racing server ACK prevents UI hangs when WebChannel is reconnecting/offline.
+    await Promise.race([
+      setDoc(docRef, { ...cleanData, id }, { merge: true }),
+      new Promise<void>(resolve => setTimeout(resolve, 5000)),
+    ]);
   } catch (error) {
     console.warn(`Firestore write warning [${path}]:`, error);
   }
@@ -75,7 +80,10 @@ export const saveDocument = async <T extends { id?: string }>(path: string, data
 export const removeDocument = async (path: string, id: string): Promise<void> => {
   try {
     const docRef = doc(db, path, id);
-    await deleteDoc(docRef);
+    await Promise.race([
+      deleteDoc(docRef),
+      new Promise<void>(resolve => setTimeout(resolve, 5000)),
+    ]);
   } catch (error) {
     console.warn(`Firestore delete warning [${path}/${id}]:`, error);
   }

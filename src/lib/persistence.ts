@@ -185,9 +185,7 @@ export const savePersistentTestItem = async (item: TestItem) => {
 };
 
 export const savePersistentTestItems = async (items: TestItem[]) => {
-  for (const item of items) {
-    await savePersistentTestItem(item);
-  }
+  await Promise.all(items.map(item => savePersistentTestItem(item)));
 };
 
 export const deletePersistentTestItem = async (id: string) => {
