@@ -185,7 +185,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               return (cond as any)?.equipment || cond?.name || '';
             })();
 
-            const rawDate = firstSample?.createdAt || exp.date || new Date().toISOString();
+            const rawDate = firstSample?.measureDate || exp.date || firstSample?.createdAt || new Date().toISOString();
             const dateStr = rawDate.includes('T') ? rawDate.split('T')[0] : rawDate;
 
             // 3. 建立樣品列 (尺寸數據格式化為小數點後 2 位)
@@ -281,7 +281,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               batchNumber: firstSample?.batchNumber || exp.title || '',
               measureDate: dateStr,
               moldBatchNumber: firstSample?.moldBatchNumber || '',
-              operator: exp.operator || '',
+              operator: firstSample?.operator || exp.operator || '',
               formulationName: firstSample?.formulationName || exp.formulationName || (exp.formulation?.[0]?.materialName || ''),
               prepareTime: '',
               curingEquipment: curEquip,

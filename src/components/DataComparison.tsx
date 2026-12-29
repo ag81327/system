@@ -783,7 +783,7 @@ export const DataComparison: React.FC = () => {
         const row = [matName];
         comparisonColumns.forEach(col => {
           const item = col.experiment.formulation?.find(f => f.materialName === matName);
-          row.push(item ? `${item.theoreticalWeight} / ${item.actualWeight || 0} ${item.unit}` : '-');
+          row.push(item ? `${item.theoreticalWeight} / ${item.actualWeight ?? 0} ${item.unit}` : '-');
         });
         data.push(row);
       });
@@ -1011,7 +1011,7 @@ export const DataComparison: React.FC = () => {
                     {Array.from(new Set(selectedExperiments.flatMap(exp => exp.formulation?.map(f => f.materialName) || []))).map(matName => {
                       const values = comparisonColumns.map(col => {
                         const item = col.experiment.formulation?.find(f => f.materialName === matName);
-                        return item ? `${item.theoreticalWeight} / ${item.actualWeight || 0} ${item.unit}` : '-';
+                        return item ? `${item.theoreticalWeight} / ${item.actualWeight ?? 0} ${item.unit}` : '-';
                       });
                       
                       if (hideIdentical && !isDifferent(values)) return null;

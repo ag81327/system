@@ -34,10 +34,20 @@ export const savePersistentProject = async (project: Project) => {
 };
 
 export const savePersistentExperiment = async (experiment: Experiment) => {
+  try {
+    localStorage.setItem(`rd_exp_${experiment.id}`, JSON.stringify(experiment));
+  } catch (e) {
+    console.warn('Failed to cache experiment in localStorage:', e);
+  }
   await firebaseService.saveExperiment(experiment);
 };
 
 export const deletePersistentExperiment = async (id: string) => {
+  try {
+    localStorage.removeItem(`rd_exp_${id}`);
+  } catch (e) {
+    // ignore
+  }
   await firebaseService.deleteExperiment(id);
 };
 
@@ -50,7 +60,29 @@ export const getPersistentExperiments = async (): Promise<Experiment[]> => {
 };
 
 export const getPersistentExperiment = async (id: string): Promise<Experiment | undefined> => {
-  return firebaseService.getExperiment(id);
+  let cached: Experiment | undefined;
+  try {
+    const raw = localStorage.getItem(`rd_exp_${id}`);
+    if (raw) cached = JSON.parse(raw) as Experiment;
+  } catch (e) {
+    // ignore
+  }
+
+  const cloud = await firebaseService.getExperiment(id);
+  if (cloud) {
+    // Preserve locally cached notes if cloud write had not synced notes yet
+    const merged: Experiment = {
+      ...cloud,
+      notes: cloud.notes !== undefined && cloud.notes !== '' ? cloud.notes : (cached?.notes || cloud.notes || ''),
+    };
+    try {
+      localStorage.setItem(`rd_exp_${id}`, JSON.stringify(merged));
+    } catch (e) {
+      // ignore
+    }
+    return merged;
+  }
+  return cached;
 };
 
 export const savePersistentExperiments = async (experiments: Experiment[]) => {

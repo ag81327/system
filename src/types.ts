@@ -175,6 +175,9 @@ export interface Sample {
   moldBatchNumber?: string;
   formulationName?: string;
   curingEnergy?: string | number;
+  measureDate?: string;
+  operator?: string;
+  enabledLensColumns?: string[];
   createdAt: string;
   gradeA?: number;
   gradeB?: number;

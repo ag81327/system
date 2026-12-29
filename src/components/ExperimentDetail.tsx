@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { 
@@ -67,6 +67,76 @@ import {
   getPersistentDefectMasters
 } from '../lib/persistence';
 
+interface DecimalInputProps {
+  value: number | undefined;
+  onChange: (val: number | undefined) => void;
+  allowUndefined?: boolean;
+  placeholder?: string;
+  className?: string;
+}
+
+const DecimalInput: React.FC<DecimalInputProps> = ({
+  value,
+  onChange,
+  allowUndefined = true,
+  placeholder,
+  className,
+}) => {
+  const [raw, setRaw] = useState<string>(() =>
+    value !== undefined && value !== null && !Number.isNaN(value) ? String(value) : ''
+  );
+  const isFocusedRef = useRef(false);
+
+  useEffect(() => {
+    if (isFocusedRef.current) return;
+    const nextStr =
+      value !== undefined && value !== null && !Number.isNaN(value) ? String(value) : '';
+    setRaw(nextStr);
+  }, [value]);
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={raw}
+      placeholder={placeholder}
+      className={className}
+      onFocus={() => {
+        isFocusedRef.current = true;
+      }}
+      onBlur={() => {
+        isFocusedRef.current = false;
+        const trimmed = raw.trim();
+        if (trimmed === '' || trimmed === '.' || trimmed === '-' || trimmed === '-.') {
+          const emptyVal = allowUndefined ? undefined : 0;
+          setRaw(emptyVal !== undefined ? String(emptyVal) : '');
+          onChange(emptyVal);
+        } else {
+          const parsed = parseFloat(trimmed);
+          if (!Number.isNaN(parsed)) {
+            setRaw(String(parsed));
+            onChange(parsed);
+          }
+        }
+      }}
+      onChange={(e) => {
+        const val = e.target.value;
+        if (val === '' || /^-?\d*\.?\d*$/.test(val)) {
+          setRaw(val);
+          if (val === '' || val === '.' || val === '-' || val === '-.') {
+            onChange(allowUndefined ? undefined : 0);
+          } else {
+            const parsed = parseFloat(val);
+            if (!Number.isNaN(parsed)) {
+              onChange(parsed);
+            }
+          }
+        }
+      }}
+    />
+  );
+};
+
 export const ExperimentDetail = () => {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -87,6 +157,7 @@ export const ExperimentDetail = () => {
   const [processParametersMaster, setProcessParametersMaster] = useState<ProcessParameterMaster[]>([]);
   const [defectMasters, setDefectMasters] = useState<DefectMaster[]>([]);
   const [notes, setNotes] = useState<string>('');
+  const [notesDraft, setNotesDraft] = useState<string>('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [isEditingNotes, setIsEditingNotes] = useState(false);
 
@@ -125,6 +196,7 @@ export const ExperimentDetail = () => {
           setFormulation(exp.formulation || []);
           setProcessConditions(exp.processConditions || []);
           setNotes(exp.notes || '');
+          setNotesDraft(exp.notes || '');
           setActiveFormulationProfileName(exp.formulationName || '未選擇設定檔');
         } else {
           toast.error('找不到實驗紀錄');
@@ -267,6 +339,14 @@ export const ExperimentDetail = () => {
 
     setSamples(updated);
     await savePersistentSamples(id || 'e1', updated);
+
+    // Sync operator back to experiment header if updated in Smart Sample Modal
+    const latestOperator = incoming[incoming.length - 1]?.operator?.trim();
+    if (experiment && latestOperator && latestOperator !== experiment.operator) {
+      const updatedExp = { ...experiment, operator: latestOperator };
+      setExperiment(updatedExp);
+      await savePersistentExperiment(updatedExp);
+    }
 
     if (!Array.isArray(sampleOrSamples)) {
       toast.success(`成功建立樣品卡片「${sampleOrSamples.sampleCode}」！(同一批次數據已統整於此卡片)`);
@@ -569,6 +649,9 @@ export const ExperimentDetail = () => {
     const defaultEnergy = getFrontCuringEnergy() || (samples.length > 0 ? (String(samples[samples.length - 1].curingEnergy || '')) : '');
     const defaultBatch = samples.length > 0 ? samples[samples.length - 1].batchNumber : 'B1';
     const defaultMoldBatch = samples.length > 0 ? (samples[samples.length - 1].moldBatchNumber || 'M-001') : 'M-001';
+    const defaultMeasureDate = samples.length > 0
+      ? (samples[samples.length - 1].measureDate || experiment?.date || '')
+      : (experiment?.date || '');
 
     setPromptConfig({
       isOpen: true,
@@ -580,10 +663,11 @@ export const ExperimentDetail = () => {
         { label: '批次', value: defaultBatch, key: 'batch' },
         { label: '模具批號', value: defaultMoldBatch, key: 'moldBatch' },
         { label: '配方名稱', value: defaultFormulation, key: 'formulationName' },
-        { label: '固化能量', value: defaultEnergy, key: 'curingEnergy' }
+        { label: '固化能量', value: defaultEnergy, key: 'curingEnergy' },
+        { label: '實驗日期', value: defaultMeasureDate, key: 'measureDate' }
       ],
       onConfirm: async (values) => {
-        const { code, batch, moldBatch, formulationName, curingEnergy } = values;
+        const { code, batch, moldBatch, formulationName, curingEnergy, measureDate } = values;
         if (code && batch) {
           const newId = `s${Date.now()}`;
           const newSample: Sample = {
@@ -594,6 +678,8 @@ export const ExperimentDetail = () => {
             moldBatchNumber: moldBatch || '',
             formulationName: formulationName !== undefined ? formulationName : defaultFormulation,
             curingEnergy: curingEnergy !== undefined ? curingEnergy : defaultEnergy,
+            measureDate: measureDate || defaultMeasureDate,
+            operator: experiment?.operator || '',
             results: [], // 改為不預設顯示所有的測試項目，讓使用者自行選擇
             createdAt: new Date().toISOString(),
             gradeA: 0,
@@ -627,10 +713,11 @@ export const ExperimentDetail = () => {
           { label: '批次', value: sample.batchNumber, key: 'batch' },
           { label: '模具批號', value: sample.moldBatchNumber || '', key: 'moldBatch' },
           { label: '配方名稱', value: curFormulation || '', key: 'formulationName' },
-          { label: '固化能量', value: curEnergy !== undefined && curEnergy !== null ? String(curEnergy) : '', key: 'curingEnergy' }
+          { label: '固化能量', value: curEnergy !== undefined && curEnergy !== null ? String(curEnergy) : '', key: 'curingEnergy' },
+          { label: '實驗日期', value: sample.measureDate || experiment?.date || '', key: 'measureDate' }
         ],
         onConfirm: async (values) => {
-          const { code, batch, moldBatch, formulationName, curingEnergy } = values;
+          const { code, batch, moldBatch, formulationName, curingEnergy, measureDate } = values;
           if (code && batch) {
             const updatedSamples = samples.map(s => s.id === sampleId ? { 
               ...s, 
@@ -638,7 +725,8 @@ export const ExperimentDetail = () => {
               batchNumber: batch, 
               moldBatchNumber: moldBatch,
               formulationName: formulationName || '',
-              curingEnergy: curingEnergy || ''
+              curingEnergy: curingEnergy || '',
+              measureDate: measureDate || ''
             } : s);
             setSamples(updatedSamples);
             await savePersistentSamples(id || 'e1', updatedSamples);
@@ -958,7 +1046,8 @@ export const ExperimentDetail = () => {
 
   const handleSaveExperiment = async (expData: Omit<Experiment, 'id'>) => {
     if (!experiment) return;
-    const updatedExp = { ...experiment, ...expData, notes };
+    const currentNotes = isEditingNotes ? notesDraft : notes;
+    const updatedExp = { ...experiment, ...expData, notes: currentNotes };
     setExperiment(updatedExp);
     setActiveFormulationProfileName('未選擇設定檔');
     await savePersistentExperiment(updatedExp);
@@ -966,9 +1055,25 @@ export const ExperimentDetail = () => {
     setIsExpModalOpen(false);
   };
 
+  const handleStartEditNotes = () => {
+    const existingContent = notes || experiment?.notes || '';
+    setNotesDraft(existingContent);
+    setIsEditingNotes(true);
+  };
+
+  const handleCancelEditNotes = () => {
+    setNotesDraft(notes || experiment?.notes || '');
+    setIsEditingNotes(false);
+  };
+
   const handleSaveNotes = async () => {
     if (!experiment) return;
-    const updatedExp = { ...experiment, notes };
+    if (notesDraft.length > 950_000) {
+      toast.error('備註內容與圖片總量過大，請刪減部分圖片後再儲存');
+      return;
+    }
+    const updatedExp = { ...experiment, notes: notesDraft };
+    setNotes(notesDraft);
     setExperiment(updatedExp);
     await savePersistentExperiment(updatedExp);
     setIsEditingNotes(false);
@@ -1373,23 +1478,24 @@ export const ExperimentDetail = () => {
                     </td>
                     <td className="py-3 pr-4">
                       <div className="flex items-center gap-1">
-                        <input 
-                          type="number" 
+                        <DecimalInput
                           value={item.theoreticalWeight}
-                          onChange={(e) => handleUpdateFormulation(item.id, 'theoreticalWeight', parseFloat(e.target.value))}
-                          className="w-16 bg-transparent border-none focus:ring-0 text-sm text-slate-700 p-0 text-right"
+                          allowUndefined={false}
+                          onChange={(val) => handleUpdateFormulation(item.id, 'theoreticalWeight', val ?? 0)}
+                          placeholder="0"
+                          className="w-20 bg-transparent border-none focus:ring-0 text-sm text-slate-700 p-0 text-right outline-none"
                         />
                         <span className="text-xs text-slate-400">{item.unit}</span>
                       </div>
                     </td>
                     <td className="py-3 pr-4">
                       <div className="flex items-center gap-1 bg-brand-50/50 rounded px-2 py-1">
-                        <input 
-                          type="number" 
-                          value={item.actualWeight || ''}
-                          onChange={(e) => handleUpdateFormulation(item.id, 'actualWeight', e.target.value === '' ? undefined : parseFloat(e.target.value))}
+                        <DecimalInput
+                          value={item.actualWeight}
+                          allowUndefined={true}
+                          onChange={(val) => handleUpdateFormulation(item.id, 'actualWeight', val)}
                           placeholder="輸入重量"
-                          className="w-16 bg-transparent border-none focus:ring-0 text-sm font-bold text-brand-600 p-0 text-right"
+                          className="w-20 bg-transparent border-none focus:ring-0 text-sm font-bold text-brand-600 p-0 text-right outline-none"
                         />
                         <span className="text-[10px] text-brand-400">{item.unit}</span>
                       </div>
@@ -1536,11 +1642,11 @@ export const ExperimentDetail = () => {
                 <div className="w-32 space-y-1">
                   <label className="text-[10px] font-bold text-slate-400 uppercase text-center block">數值與單位</label>
                   <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-lg px-1.5 py-1.5">
-                    <input 
-                      type="number" 
+                    <DecimalInput
                       value={c.value}
-                      onChange={(e) => handleUpdateCondition(c.id, { value: parseFloat(e.target.value) })}
-                      className="w-full bg-transparent border-none focus:ring-0 text-sm font-bold text-slate-700 p-0 text-right"
+                      allowUndefined={false}
+                      onChange={(val) => handleUpdateCondition(c.id, { value: val ?? 0 })}
+                      className="w-full bg-transparent border-none focus:ring-0 text-sm font-bold text-slate-700 p-0 text-right outline-none"
                     />
                     <input 
                       type="text" 
@@ -1643,37 +1749,50 @@ export const ExperimentDetail = () => {
                 <p className="text-xs text-slate-500">在此排版實驗過程、觀察結果與插入圖片。</p>
               </div>
             </div>
-            <button 
-              onClick={() => isEditingNotes ? handleSaveNotes() : setIsEditingNotes(true)}
-              className={cn(
-                "px-5 py-2 rounded-xl text-sm font-bold transition-all shadow-sm flex items-center gap-2",
-                isEditingNotes ? "bg-brand-600 text-white hover:bg-brand-700 shadow-brand-100" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+            <div className="flex items-center gap-2">
+              {isEditingNotes && (
+                <button
+                  type="button"
+                  onClick={handleCancelEditNotes}
+                  className="px-4 py-2 rounded-xl text-sm font-bold bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 transition-all cursor-pointer"
+                >
+                  取消
+                </button>
               )}
-            >
-              {isEditingNotes ? (
-                <>
-                  <Save className="w-4 h-4" />
-                  儲存備註
-                </>
-              ) : (
-                <>
-                  <Edit3 className="w-4 h-4" />
-                  編輯備註
-                </>
-              )}
-            </button>
+              <button 
+                type="button"
+                onClick={() => isEditingNotes ? handleSaveNotes() : handleStartEditNotes()}
+                className={cn(
+                  "px-5 py-2 rounded-xl text-sm font-bold transition-all shadow-sm flex items-center gap-2 cursor-pointer",
+                  isEditingNotes ? "bg-brand-600 text-white hover:bg-brand-700 shadow-brand-100" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                )}
+              >
+                {isEditingNotes ? (
+                  <>
+                    <Save className="w-4 h-4" />
+                    儲存備註
+                  </>
+                ) : (
+                  <>
+                    <Edit3 className="w-4 h-4" />
+                    編輯備註
+                  </>
+                )}
+              </button>
+            </div>
           </div>
           
           {isEditingNotes ? (
             <div className="space-y-4 animate-in fade-in slide-in-from-top-2 duration-300">
               <RichTextEditor 
-                content={notes} 
-                onChange={setNotes}
+                key={`notes-editor-${experiment.id}`}
+                content={notesDraft} 
+                onChange={setNotesDraft}
                 placeholder="在此輸入實驗詳細備註，可直接貼上圖片或使用工具列插入圖片..."
               />
-              <div className="flex items-center gap-2 text-xs text-slate-400 bg-slate-50 p-3 rounded-lg border border-slate-100">
-                <AlertCircle className="w-4 h-4 text-brand-500" />
-                <p>提示：您可以直接從剪貼簿貼上圖片，或點擊工具列的圖片圖示上傳。圖片將直接嵌入文章中。</p>
+              <div className="flex items-center gap-2 text-xs text-slate-500 bg-slate-50 p-3 rounded-lg border border-slate-100">
+                <AlertCircle className="w-4 h-4 text-brand-500 shrink-0" />
+                <p>提示：可直接貼上或拖放圖片。點選圖片後可拖曳邊角縮放大小，或使用工具列快速切換尺寸（25%～100%）與排版（靠左、置中、靠右、多圖並排、圖左文右、圖右文左）。</p>
               </div>
             </div>
           ) : (
@@ -1876,6 +1995,12 @@ export const ExperimentDetail = () => {
                         {sample.curingEnergy !== undefined && sample.curingEnergy !== '' 
                           ? String(sample.curingEnergy) 
                           : (getFrontCuringEnergy() || '-')}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">實驗日期</p>
+                      <p className="text-sm font-medium text-slate-600">
+                        {sample.measureDate || experiment.date || '-'}
                       </p>
                     </div>
                   </div>
@@ -2101,22 +2226,29 @@ export const ExperimentDetail = () => {
                       </button>
                     </div>
 
-                    {expandedLensRowsMap[sample.id] && (
+                    {expandedLensRowsMap[sample.id] && (() => {
+                      const isColVisible = (colKey: string) => {
+                        if (sample.enabledLensColumns && sample.enabledLensColumns.length > 0) {
+                          return sample.enabledLensColumns.includes(colKey);
+                        }
+                        return true;
+                      };
+                      return (
                       <div className="overflow-x-auto border border-slate-200 rounded-xl bg-white max-h-[340px] overflow-y-auto">
                         <table className="w-full text-xs text-left border-collapse font-mono">
                           <thead className="bg-slate-100 text-slate-600 font-bold sticky top-0 z-10 shadow-xs">
                             <tr>
                               <th className="p-2 border-b border-r text-center w-14">編號</th>
-                              <th className="p-2 border-b border-r text-center">DIA</th>
-                              <th className="p-2 border-b border-r text-center">BC</th>
-                              <th className="p-2 border-b border-r text-center">CT</th>
-                              <th className="p-2 border-b border-r text-center">ET-1</th>
-                              <th className="p-2 border-b border-r text-center">ET-2</th>
-                              <th className="p-2 border-b border-r text-center">ET-3</th>
-                              <th className="p-2 border-b border-r text-center">ET-4</th>
-                              <th className="p-2 border-b border-r text-center">FC (屈光度)</th>
-                              <th className="p-2 border-b border-r text-center">外觀缺陷</th>
-                              <th className="p-2 border-b text-center">紋路</th>
+                              {isColVisible('dia') && <th className="p-2 border-b border-r text-center">DIA</th>}
+                              {isColVisible('bc') && <th className="p-2 border-b border-r text-center">BC</th>}
+                              {isColVisible('ct') && <th className="p-2 border-b border-r text-center">CT</th>}
+                              {isColVisible('et1') && <th className="p-2 border-b border-r text-center">ET-1</th>}
+                              {isColVisible('et2') && <th className="p-2 border-b border-r text-center">ET-2</th>}
+                              {isColVisible('et3') && <th className="p-2 border-b border-r text-center">ET-3</th>}
+                              {isColVisible('et4') && <th className="p-2 border-b border-r text-center">ET-4</th>}
+                              {isColVisible('fc') && <th className="p-2 border-b border-r text-center">FC (屈光度)</th>}
+                              {isColVisible('defects') && <th className="p-2 border-b border-r text-center">外觀缺陷</th>}
+                              {isColVisible('grain') && <th className="p-2 border-b text-center">紋路</th>}
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-100">
@@ -2128,41 +2260,46 @@ export const ExperimentDetail = () => {
                               return (
                                 <tr key={lIdx} className="hover:bg-slate-50">
                                   <td className="p-2 border-r text-center font-bold text-slate-800">{lr.code || `#${lr.index || lIdx + 1}`}</td>
-                                  <td className="p-2 border-r text-center">{lr.dia ?? '-'}</td>
-                                  <td className="p-2 border-r text-center">{lr.bc ?? '-'}</td>
-                                  <td className="p-2 border-r text-center">{lr.ct ?? '-'}</td>
-                                  <td className="p-2 border-r text-center">{lr.et1 ?? '-'}</td>
-                                  <td className="p-2 border-r text-center">{lr.et2 ?? '-'}</td>
-                                  <td className="p-2 border-r text-center">{lr.et3 ?? '-'}</td>
-                                  <td className="p-2 border-r text-center">{lr.et4 ?? '-'}</td>
-                                  <td className="p-2 border-r text-center">{lr.fc ?? '-'}</td>
-                                  <td className="p-2 border-r text-center font-sans">
-                                    {defArr.length > 0 ? (
-                                      <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-100 text-purple-700 font-bold border border-purple-200">
-                                        {defArr.join(', ')} (✕)
-                                      </span>
-                                    ) : (
-                                      <span className="text-slate-300">-</span>
-                                    )}
-                                  </td>
-                                  <td className="p-2 text-center font-bold">
-                                    {lr.grainGrade ? (
-                                      <span className={cn(
-                                        "px-1.5 py-0.5 rounded text-[10px]",
-                                        lr.grainGrade === 'A' ? "bg-emerald-100 text-emerald-700" :
-                                        lr.grainGrade === 'B' ? "bg-blue-100 text-blue-700" : "bg-amber-100 text-amber-700"
-                                      )}>
-                                        {lr.grainGrade}
-                                      </span>
-                                    ) : '-'}
-                                  </td>
+                                  {isColVisible('dia') && <td className="p-2 border-r text-center">{lr.dia ?? '-'}</td>}
+                                  {isColVisible('bc') && <td className="p-2 border-r text-center">{lr.bc ?? '-'}</td>}
+                                  {isColVisible('ct') && <td className="p-2 border-r text-center">{lr.ct ?? '-'}</td>}
+                                  {isColVisible('et1') && <td className="p-2 border-r text-center">{lr.et1 ?? '-'}</td>}
+                                  {isColVisible('et2') && <td className="p-2 border-r text-center">{lr.et2 ?? '-'}</td>}
+                                  {isColVisible('et3') && <td className="p-2 border-r text-center">{lr.et3 ?? '-'}</td>}
+                                  {isColVisible('et4') && <td className="p-2 border-r text-center">{lr.et4 ?? '-'}</td>}
+                                  {isColVisible('fc') && <td className="p-2 border-r text-center">{lr.fc ?? '-'}</td>}
+                                  {isColVisible('defects') && (
+                                    <td className="p-2 border-r text-center font-sans">
+                                      {defArr.length > 0 ? (
+                                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-purple-100 text-purple-700 font-bold border border-purple-200">
+                                          {defArr.join(', ')} (✕)
+                                        </span>
+                                      ) : (
+                                        <span className="text-slate-300">-</span>
+                                      )}
+                                    </td>
+                                  )}
+                                  {isColVisible('grain') && (
+                                    <td className="p-2 text-center font-bold">
+                                      {lr.grainGrade ? (
+                                        <span className={cn(
+                                          "px-1.5 py-0.5 rounded text-[10px]",
+                                          lr.grainGrade === 'A' ? "bg-emerald-100 text-emerald-700" :
+                                          lr.grainGrade === 'B' ? "bg-blue-100 text-blue-700" : "bg-amber-100 text-amber-700"
+                                        )}>
+                                          {lr.grainGrade}
+                                        </span>
+                                      ) : '-'}
+                                    </td>
+                                  )}
                                 </tr>
                               );
                             })}
                           </tbody>
                         </table>
                       </div>
-                    )}
+                      );
+                    })()}
                   </div>
                 )}
               </div>
@@ -2393,9 +2530,28 @@ export const ExperimentDetail = () => {
         defectMasters={defectMasters}
         defectTypes={defectTypes}
         projectSpecs={project?.specs}
-        defaultBatchNumber={samples.length > 0 ? samples[samples.length - 1].batchNumber : '20260625'}
-        defaultMoldBatchNumber={samples.length > 0 ? (samples[samples.length - 1].moldBatchNumber || '') : '上模 : 0529 #3 / 下模 : 0905 #3'}
-        defaultFormulationName={getFrontFormulationName() || '20260625 HIUS10043'}
+        defaultBatchNumber={
+          samples.length > 0
+            ? samples[samples.length - 1].batchNumber
+            : (experiment.date ? experiment.date.replace(/-/g, '') : 'B1')
+        }
+        defaultMoldBatchNumber={
+          samples.length > 0 ? (samples[samples.length - 1].moldBatchNumber || '') : ''
+        }
+        defaultFormulationName={
+          getFrontFormulationName() ||
+          (samples.length > 0 ? (samples[samples.length - 1].formulationName || '') : '')
+        }
+        defaultCuringEnergy={
+          getFrontCuringEnergy() ||
+          (samples.length > 0 ? String(samples[samples.length - 1].curingEnergy || '') : '')
+        }
+        defaultDate={
+          samples.length > 0
+            ? (samples[samples.length - 1].measureDate || experiment.date)
+            : experiment.date
+        }
+        defaultOperator={experiment.operator}
         onSaveBatch={handleBatchSaveSamples}
       />
 

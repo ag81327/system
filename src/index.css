@@ -82,15 +82,57 @@
 }
 
 /* Tiptap Rich Text Styles */
+.rich-text-content {
+  overflow: hidden;
+}
+
+.rich-text-content::after {
+  content: "";
+  display: table;
+  clear: both;
+}
+
 .rich-text-content img {
   max-width: 100%;
   height: auto;
   border-radius: 0.75rem;
-  margin: 2rem 0;
   box-shadow: 0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+}
+
+.rich-text-content img:not([data-align]) {
   display: block;
-  margin-left: auto;
-  margin-right: auto;
+  margin: 1.5rem auto;
+}
+
+.rich-text-content img[data-align="left"] {
+  display: block;
+  margin: 1rem auto 1rem 0;
+}
+
+.rich-text-content img[data-align="center"] {
+  display: block;
+  margin: 1rem auto;
+}
+
+.rich-text-content img[data-align="right"] {
+  display: block;
+  margin: 1rem 0 1rem auto;
+}
+
+.rich-text-content img[data-align="inline"] {
+  display: inline-block;
+  vertical-align: top;
+  margin: 0.5rem 0.75rem 0.5rem 0;
+}
+
+.rich-text-content img[data-align="float-left"] {
+  float: left;
+  margin: 0.25rem 1.25rem 0.75rem 0;
+}
+
+.rich-text-content img[data-align="float-right"] {
+  float: right;
+  margin: 0.25rem 0 0.75rem 1.25rem;
 }
 
 .rich-text-content h1 {
