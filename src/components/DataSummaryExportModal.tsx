@@ -62,6 +62,21 @@ const ctFormat = new Intl.NumberFormat('en-US', {
 const moldKeys = ['upperBatch','upperCavity','lowerBatch','lowerPower'] as const;
 const moldLabels = ['上蓋批次','上蓋穴號','下蓋批次','下蓋度數'];
 
+const defectPercent = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 1 });
+
+function defectRate(count: number, samples?: number) {
+  return samples && samples > 0 ? defectPercent.format(count / samples) : '—';
+}
+
+function defectText(count: number, samples?: number) {
+  return count + ' (' + defectRate(count, samples) + ')';
+}
+
+// Keep the count numeric for spreadsheet calculations.
+function excelDefect(count: number, samples?: number) {
+  return { t: 'n', v: count, z: '0" (' + defectRate(count, samples) + ')"' };
+}
+
 function getSampleCount(sample: Sample): number | undefined {
   if (sample.lensRows?.length) return sample.lensRows.length;
   return sample.results?.reduce((max, result) => Math.max(max, result.rawValues?.length ?? 0), 0) || undefined;
@@ -938,9 +953,11 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       defectSums[d] = calcDefectSum(d);
     });
 
+    const totalSamples = rows.reduce((total, row) => total + (row.sampleCount ?? 0), 0);
     return {
       sampleCode: '平均 / 總計',
-      sampleCount: rows.reduce((total, row) => total + (row.sampleCount ?? 0), 0) || '—',
+      sampleCount: totalSamples || '—',
+      rateDenominator: rows.every(row => (row.sampleCount ?? 0) > 0) ? totalSamples : undefined,
       dia: calcAvg('dia'),
       bc: calcAvg('bc'),
       ct: calcAvg('ct'),
@@ -989,7 +1006,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     const widths = [
       112, 76, 112, 76, 64,
       ...visibleCharCols.map(() => 78),
-      ...visibleDefectCols.map(() => 60),
+      ...visibleDefectCols.map(() => 88),
       ...Array<number>(gradeCount).fill(64),
     ];
     const minWidth = widths.reduce((sum, w) => sum + w, 0);
@@ -1194,7 +1211,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       const vals: any[] = [
         ...moldValues(block.experimentId, r.id), r.sampleCount ?? '—',
         ...visibleCharCols.map(c => excelMean(r[c.key], c.key)),
-        ...visibleDefectCols.map(dName => formatVal(r.defects?.[dName] ?? 0)),
+        ...visibleDefectCols.map(dName => excelDefect(r.defects?.[dName] ?? 0, r.sampleCount)),
         ...(showGrades ? [formatVal(r.gradeA), formatVal(r.gradeB), formatVal(r.gradeC)] : []),
       ];
       data.push(buildSegmentedRow(vals, rowIdx));
@@ -1207,7 +1224,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       const sumVals: any[] = [
         sum.sampleCode, '', '', '', sum.sampleCount,
         ...visibleCharCols.map(c => excelMean(sum[c.key], c.key)),
-        ...visibleDefectCols.map(dName => sum.defects[dName] ?? 0),
+        ...visibleDefectCols.map(dName => excelDefect(sum.defects[dName] ?? 0, sum.rateDenominator)),
         ...(showGrades ? [sum.gradeA, sum.gradeB, sum.gradeC] : []),
       ];
       data.push(buildSegmentedRow(sumVals, rowIdx));
@@ -1318,8 +1335,24 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       defectGroupSpan,
       gradeGroupSpan,
     } = layout;
-    const segments = headerPairs(4);
-    const topSegments = headerPairs(3);
+    // 外框由主表格繪製，內部僅畫欄位左線和兩列之間的分隔線。
+    const infoRow = (values: string[], first: boolean) => {
+      const widths = headerPairs(first ? 3 : 4);
+      const fields = values.map((value, i) => {
+        const label = i % 2 === 0;
+        const style = [
+          'display:flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:0;padding:3px 4px;line-height:1.2',
+          'width:' + widths[i],
+          i > 0 && 'border-left:1px solid #000',
+          label && 'background:#f8fafc',
+          (label || (first && i === 1)) && 'font-weight:bold',
+        ].filter(Boolean).join(';');
+        return '<div style="' + style + '">' + escapeHtml(value) + '</div>';
+      });
+      const divider = first ? 'border-bottom:1px solid #000!important;' : '';
+      return '<tr><td colspan="' + gridCols + '" style="padding:0;border:0!important;' + divider +
+        '"><div style="display:flex;width:100%">' + fields.join('') + '</div></td></tr>';
+    };
     const sum = includeSummary ? calculateBlockSummary(block.rows, visibleDefectCols) : null;
 
     return `
@@ -1334,31 +1367,8 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               </td>
             </tr>
 
-            <!-- 表頭第一列 -->
-            <tr><td colspan="${gridCols}" style="padding:0;border:0!important">
-              <table style="width:100%;table-layout:fixed;border-collapse:collapse;border:0!important;font:inherit"><tbody><tr>
-              <td style="width:${topSegments[0]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">生產批號</td>
-              <td style="width:${topSegments[1]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; font-weight: bold; line-height: 1.2;">${block.batchNumber || ''}</td>
-              <td style="width:${topSegments[2]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">量測日期:</td>
-              <td style="width:${topSegments[3]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.measureDate || ''}</td>
-              <td style="width:${topSegments[4]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">檢測人員:</td>
-              <td style="width:${topSegments[5]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.operator || ''}</td>
-              </tr></tbody></table>
-            </td></tr>
-
-            <!-- 表頭第二列 -->
-            <tr><td colspan="${gridCols}" style="padding:0;border:0!important">
-              <table style="width:100%;table-layout:fixed;border-collapse:collapse;border:0!important;font:inherit"><tbody><tr>
-              <td style="width:${segments[0]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">材料名稱/批次</td>
-              <td style="width:${segments[1]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.formulationName || ''}</td>
-              <td style="width:${segments[2]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">配置時間</td>
-              <td style="width:${segments[3]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.prepareTime || ''}</td>
-              <td style="width:${segments[4]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">固化設備</td>
-              <td style="width:${segments[5]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${escapeHtml(block.curingEquipment)}</td>
-              <td style="width:${segments[6]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">固化能量</td>
-              <td style="width:${segments[7]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.curingEnergy || ''}</td>
-              </tr></tbody></table>
-            </td></tr>
+            ${infoRow(['生產批號', block.batchNumber, '量測日期:', block.measureDate, '檢測人員:', block.operator], true)}
+            ${infoRow(['材料名稱/批次', block.formulationName, '配置時間', block.prepareTime, '固化設備', block.curingEquipment, '固化能量', block.curingEnergy], false)}
 
             <!-- 大分類標題 (Row 3) -->
             <tr style="border-top: 2px solid #000000;">
@@ -1390,7 +1400,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                   ${moldValues(block.experimentId, r.id).map((v,i) => `<td colspan="${sampleSeg.moldSegs[i].span}" style="border: 1px solid #000000; font-weight: bold; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${escapeHtml(v)}</td>`).join('')}
                   <td colspan="${sampleSeg.countSeg.span}" style="border:1px solid #000;padding:3px 2px">${r.sampleCount ?? "—"}</td>
                   ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="background:${meanColor(block, r, c.key)}; border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${escapeHtml(displayMean(r[c.key], c.key))}</td>`).join('')}
-                  ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.defects[d] ?? 0}</td>`).join('')}
+                  ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${defectText(r.defects[d] ?? 0, r.sampleCount)}</td>`).join('')}
                   ${showGrades ? `
                     <td colspan="${gradeSegs[0].span}" style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeA ?? 0}</td>
                     <td colspan="${gradeSegs[1].span}" style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #1d4ed8; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeB ?? 0}</td>
@@ -1406,7 +1416,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                 <td colspan="${sampleSeg.span}" style="border: 1px solid #000000; color: #78350f; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.sampleCode}</td>
                 <td colspan="${sampleSeg.countSeg.span}" style="border:1px solid #000;padding:3px 2px">${sum.sampleCount}</td>
                 ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${displayMean(sum[c.key], c.key)}</td>`).join('')}
-                ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.defects[d] ?? 0}</td>`).join('')}
+                ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${defectText(sum.defects[d] ?? 0, sum.rateDenominator)}</td>`).join('')}
                 ${showGrades ? `
                   <td colspan="${gradeSegs[0].span}" style="border: 1px solid #000000; background: #ddd6fe; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeA}</td>
                   <td colspan="${gradeSegs[1].span}" style="border: 1px solid #000000; background: #ddd6fe; color: #1d4ed8; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.gradeB}</td>
@@ -2724,7 +2734,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                               {/* 缺陷數據 */}
                               {visibleDefectCols.map((defName, dIdx) => (
                                 <td key={defName} colSpan={defectSegs[dIdx].span} className="border-r border-slate-900 px-0.5 font-mono text-center text-[11px] font-bold text-slate-800">
-                                  {row.defects?.[defName] ?? 0}
+                                  {defectText(row.defects?.[defName] ?? 0, row.sampleCount)}
                                 </td>
                               ))}
 
@@ -2781,7 +2791,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                               
                               {visibleDefectCols.map((defName, dIdx) => (
                                 <td key={defName} colSpan={defectSegs[dIdx].span} className="border-r border-slate-900 px-1 font-mono text-slate-800 text-[11px]">
-                                  {sum.defects[defName]}
+                                  {defectText(sum.defects[defName] ?? 0, sum.rateDenominator)}
                                 </td>
                               ))}
 
@@ -2809,7 +2819,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
         <div className="px-5 py-3 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 print:hidden shrink-0">
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-            <span>鏡片缺陷數量由樣品資料自動帶入，無法在此編輯。CT 顯示至小數點後 3 位，其餘平均值至多 2 位。</span>
+            <span>鏡片缺陷顯示片數及占樣本數的比例，樣本數不完整時比例顯示「—」。CT 顯示至小數點後 3 位，其餘平均值至多 2 位。</span>
           </div>
 
           <div className="flex items-center gap-2.5">
