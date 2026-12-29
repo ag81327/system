@@ -1,3 +1,4 @@
+import { formatMoldBatch, splitMoldBatch } from '../lib/moldBatch';
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
@@ -154,7 +155,8 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
   const [targetSampleOption, setTargetSampleOption] = useState<string>('new');
   const [sampleCode, setSampleCode] = useState(defaultNextCode);
   const [batchNumber, setBatchNumber] = useState(defaultBatchNumber || 'B1');
-  const [moldBatchNumber, setMoldBatchNumber] = useState(defaultMoldBatchNumber || '');
+  const [mold, setMold] = useState(() => splitMoldBatch(defaultMoldBatchNumber || ''));
+  const setMoldBatchNumber = (value: string) => setMold(splitMoldBatch(value));
   const [formulationName, setFormulationName] = useState(defaultFormulationName || '');
   const [dateStr, setDateStr] = useState(() => normalizeDateToISO(defaultDate));
   const [operator, setOperator] = useState(defaultOperator || '');
@@ -1252,7 +1254,7 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
         experimentId,
         sampleCode: finalSampleCode,
         batchNumber: uniformBatch,
-        moldBatchNumber: moldBatchNumber.trim(),
+        moldBatchNumber: formatMoldBatch(mold.upper, mold.lower),
         formulationName: formulationName.trim(),
         curingEnergy: existingCard?.curingEnergy ?? defaultCuringEnergy ?? '',
         measureDate: dateStr.trim(),
@@ -1810,18 +1812,17 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                   </div>
 
                   {/* Mold Batch */}
-                  <div className="flex flex-col justify-end sm:col-span-2">
-                    <label className="text-slate-500 font-bold block mb-1 whitespace-nowrap">
-                      模具批號
+                  {(['upper', 'lower'] as const).map(side => (
+                    <label key={side} className="flex flex-col justify-end">
+                      <span className="text-slate-500 font-bold mb-1">{side === 'upper' ? '上模批號' : '下模批號'}</span>
+                      <input
+                        type="text"
+                        value={mold[side]}
+                        onChange={e => setMold({ ...mold, [side]: e.target.value })}
+                        className="w-full h-[34px] px-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium focus:bg-white focus:border-brand-500"
+                      />
                     </label>
-                    <input
-                      type="text"
-                      value={moldBatchNumber}
-                      onChange={(e) => setMoldBatchNumber(e.target.value)}
-                      placeholder="輸入模具批號"
-                      className="w-full h-[34px] px-2.5 bg-slate-50 border border-slate-200 rounded-lg outline-none font-medium focus:bg-white focus:border-brand-500"
-                    />
-                  </div>
+                  ))}
 
                   {/* Experiment / Measurement Date (linked with other cards) */}
                   <div className="flex flex-col justify-end">

@@ -1,3 +1,4 @@
+import { formatMoldBatch, splitMoldBatch } from '../lib/moldBatch';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
@@ -723,13 +724,14 @@ export const ExperimentDetail = () => {
       inputs: [
         { label: '樣品編號', value: nextCode, key: 'code' },
         { label: '批次', value: defaultBatch, key: 'batch' },
-        { label: '模具批號', value: defaultMoldBatch, key: 'moldBatch' },
+        { label: '上模批號', value: splitMoldBatch(defaultMoldBatch).upper, key: 'upperBatch' },
+        { label: '下模批號', value: splitMoldBatch(defaultMoldBatch).lower, key: 'lowerBatch' },
         { label: '配方名稱', value: defaultFormulation, key: 'formulationName' },
         { label: '固化能量', value: defaultEnergy, key: 'curingEnergy' },
         { label: '實驗日期', value: defaultMeasureDate, key: 'measureDate' }
       ],
       onConfirm: async (values) => {
-        const { code, batch, moldBatch, formulationName, curingEnergy, measureDate } = values;
+        const { code, batch, upperBatch, lowerBatch, formulationName, curingEnergy, measureDate } = values;
         if (code && batch) {
           const newId = `s${Date.now()}`;
           const newSample: Sample = {
@@ -737,7 +739,7 @@ export const ExperimentDetail = () => {
             experimentId: id || 'e1',
             sampleCode: code,
             batchNumber: batch,
-            moldBatchNumber: moldBatch || '',
+            moldBatchNumber: formatMoldBatch(upperBatch, lowerBatch),
             formulationName: formulationName !== undefined ? formulationName : defaultFormulation,
             curingEnergy: curingEnergy !== undefined ? curingEnergy : defaultEnergy,
             measureDate: measureDate || defaultMeasureDate,
@@ -773,19 +775,20 @@ export const ExperimentDetail = () => {
         inputs: [
           { label: '樣品編號', value: sample.sampleCode, key: 'code' },
           { label: '批次', value: sample.batchNumber, key: 'batch' },
-          { label: '模具批號', value: sample.moldBatchNumber || '', key: 'moldBatch' },
+          { label: '上模批號', value: splitMoldBatch(sample.moldBatchNumber || '').upper, key: 'upperBatch' },
+          { label: '下模批號', value: splitMoldBatch(sample.moldBatchNumber || '').lower, key: 'lowerBatch' },
           { label: '配方名稱', value: curFormulation || '', key: 'formulationName' },
           { label: '固化能量', value: curEnergy !== undefined && curEnergy !== null ? String(curEnergy) : '', key: 'curingEnergy' },
           { label: '實驗日期', value: sample.measureDate || experiment?.date || '', key: 'measureDate' }
         ],
         onConfirm: async (values) => {
-          const { code, batch, moldBatch, formulationName, curingEnergy, measureDate } = values;
+          const { code, batch, upperBatch, lowerBatch, formulationName, curingEnergy, measureDate } = values;
           if (code && batch) {
             const updatedSamples = samples.map(s => s.id === sampleId ? { 
               ...s, 
               sampleCode: code, 
               batchNumber: batch, 
-              moldBatchNumber: moldBatch,
+              moldBatchNumber: formatMoldBatch(upperBatch, lowerBatch),
               formulationName: formulationName || '',
               curingEnergy: curingEnergy || '',
               measureDate: measureDate || ''
@@ -2044,8 +2047,10 @@ export const ExperimentDetail = () => {
                       <p className="text-sm font-medium text-slate-600">{sample.batchNumber}</p>
                     </div>
                     <div>
-                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">模具批號</p>
-                      <p className="text-sm font-medium text-slate-600">{sample.moldBatchNumber || '-'}</p>
+                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">上模批號</p>
+                      <p className="text-sm font-medium text-slate-600">{splitMoldBatch(sample.moldBatchNumber).upper || '-'}</p>
+                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">下模批號</p>
+                      <p className="text-sm font-medium text-slate-600">{splitMoldBatch(sample.moldBatchNumber).lower || '-'}</p>
                     </div>
                     <div>
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">配方名稱</p>

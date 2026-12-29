@@ -1,3 +1,4 @@
+import { LandscapePreview } from './LandscapePreview';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
@@ -19,15 +20,53 @@ import {
   FileDown,
   Loader2,
   Database,
-  Settings2
+  Settings2,
+  Image as ImageIcon,
+  CheckSquare
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { Experiment, Sample, TestItem, DefectMaster } from '../types';
-import { getPersistentSamples, getPersistentTestItems, getPersistentDefectMasters } from '../lib/persistence';
+import { Experiment, Project, Sample, TestItem, DefectMaster } from '../types';
+import {
+  getPersistentSamples,
+  getPersistentTestItems,
+  getPersistentDefectMasters,
+  getPersistentProjects
+} from '../lib/persistence';
+import {
+  CORE_METRICS,
+  CoreMetricKey,
+  ComboOverride,
+  SUMMARY_COLORS,
+  buildMoldComboRecords,
+  sampleDefectCount,
+  downloadHtmlAsPng,
+  formatSpecRangeText,
+  generateImageASingleMetricHtml,
+  generateImageBAllRawHtml,
+  generateImageCAllMeansHtml,
+  generateImageDQualifiedOnlyHtml,
+  escapeHtml,
+  getStatusCellStyle,
+  judgeValueAgainstSpec,
+  resolveMetricSpec,
+} from '../lib/summaryChartGenerator';
+
+// 表頭使用獨立的 36 格網格，兩列標籤均佔 1/9，其餘空間平均分給各值。
+const headerPairs = (count: 3 | 4) =>
+  Array.from({ length: count * 2 }, (_, i) => ((i % 2 === 0 ? 4 : 36 / count - 4) / 36 * 100) + '%');
+
+const moldKeys = ['upperBatch','upperCavity','lowerBatch','lowerPower'] as const;
+const moldLabels = ['上蓋批次','上蓋穴號','下蓋批次','下蓋度數'];
+
+function getSampleCount(sample: Sample): number | undefined {
+  if (sample.lensRows?.length) return sample.lensRows.length;
+  return sample.results?.reduce((max, result) => Math.max(max, result.rawValues?.length ?? 0), 0) || undefined;
+}
 
 export interface ReportRow {
   id: string;
   sampleCode: string;
+  sampleCount?: number;
   dia: string | number;
   bc: string | number;
   ct: string | number;
@@ -47,7 +86,6 @@ export interface ReportBlock {
   experimentTitle: string;
   batchNumber: string;        // 生產批號
   measureDate: string;        // 量測日期
-  moldBatchNumber: string;    // 模具批號
   operator: string;           // 檢測人員
   formulationName: string;    // 材料名稱/批次
   prepareTime: string;        // 配置時間
@@ -153,6 +191,42 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
   const [dbDefectMasters, setDbDefectMasters] = useState<DefectMaster[]>([]);
   // 樣品中出現過的所有缺陷名稱
   const [allRecordedDefects, setAllRecordedDefects] = useState<string[]>([]);
+  const [loadedProjects, setLoadedProjects] = useState<Project[]>([]);
+  const [loadedTestItems, setLoadedTestItems] = useState<TestItem[]>([]);
+  const [loadedSamplesByExp, setLoadedSamplesByExp] = useState<Record<string, Sample[]>>({});
+
+  // 圖表檢視分頁：原本數據彙整表 + 圖片 A ~ D
+  const [chartViewTab, setChartViewTab] = useState<
+    'summary' | 'imageA' | 'imageB' | 'imageC' | 'imageD'
+  >('summary');
+  const [imageAMetricFilter, setImageAMetricFilter] = useState<'all' | CoreMetricKey>('all');
+  const [showComboEditor, setShowComboEditor] = useState<boolean>(false);
+  const [comboOverrides, setComboOverrides] = useState<Record<string, ComboOverride>>({});
+  const [fallbackSpecInputs, setFallbackSpecInputs] = useState<
+    Record<CoreMetricKey, { min: string; max: string }>
+  >({
+    dia: { min: '', max: '' },
+    bc: { min: '', max: '' },
+    ct: { min: '', max: '' },
+    pwr: { min: '', max: '' },
+  });
+
+  // 多選生成表格圖片視窗狀態
+  const [isImageExportModalOpen, setIsImageExportModalOpen] = useState<boolean>(false);
+  const [isExportingImages, setIsExportingImages] = useState<boolean>(false);
+  const [selectedImageTypes, setSelectedImageTypes] = useState<{
+    originalSummary: boolean;
+    imageA: boolean;
+    imageB: boolean;
+    imageC: boolean;
+    imageD: boolean;
+  }>({
+    originalSummary: true,
+    imageA: true,
+    imageB: true,
+    imageC: true,
+    imageD: true,
+  });
   
   const [defectDropdownOpenFor, setDefectDropdownOpenFor] = useState<string | null>(null);
   const [defectSearchText, setDefectSearchText] = useState<string>('');
@@ -177,19 +251,24 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     const loadData = async () => {
       setIsLoading(true);
       try {
-        const [testItems, defectMasters] = await Promise.all([
+        const [testItems, defectMasters, projects] = await Promise.all([
           getPersistentTestItems(),
-          getPersistentDefectMasters()
+          getPersistentDefectMasters(),
+          getPersistentProjects()
         ]);
         const validMasters = defectMasters || [];
         setDbDefectMasters(validMasters);
+        setLoadedTestItems(testItems || []);
+        setLoadedProjects(projects || []);
 
         const sampleDefectCollector = new Set<string>();
         const allLoadedSamples: Sample[] = [];
+        const samplesMap: Record<string, Sample[]> = {};
 
         const blocks: ReportBlock[] = await Promise.all(
           experiments.map(async (exp) => {
             const samples = await getPersistentSamples(exp.id);
+            samplesMap[exp.id] = samples;
             allLoadedSamples.push(...samples);
             const firstSample = samples[0];
 
@@ -261,7 +340,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                     .filter((v: any) => typeof v === 'number' && !isNaN(v));
                   if (vals.length > 0) {
                     const avg = vals.reduce((a: number, b: number) => a + b, 0) / vals.length;
-                    return Number(avg.toFixed(2));
+                    return avg;
                   }
                 }
                 if (s.results && s.results.length > 0) {
@@ -270,7 +349,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                     const res = s.results.find(r => r.testItemId === matchItem.id);
                     if (res && res.mean !== undefined) {
                       const num = parseFloat(String(res.mean));
-                      return isNaN(num) ? res.mean : Number(num.toFixed(2));
+                      return isNaN(num) ? res.mean : num;
                     }
                   }
                 }
@@ -279,20 +358,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
               const rowDefects: Record<string, number> = {};
               defectColumns.forEach(defName => {
-                const match = s.defects?.find(d => d.type === defName);
-                if (match && typeof match.count === 'number') {
-                  rowDefects[defName] = match.count;
-                  return;
-                }
-                if (s.lensRows && s.lensRows.length > 0) {
-                  if (defName === '紋路') {
-                    rowDefects[defName] = s.lensRows.filter((r: any) => r.defects?.['紋路'] || r.grainGrade === 'C').length;
-                  } else {
-                    rowDefects[defName] = s.lensRows.filter((r: any) => r.defects?.[defName]).length;
-                  }
-                  return;
-                }
-                rowDefects[defName] = 0;
+                rowDefects[defName] = sampleDefectCount(s, defName);
               });
 
               const gradeA = s.gradeA ?? (s.lensRows ? s.lensRows.filter((r: any) => r.grainGrade === 'A').length : 0);
@@ -302,6 +368,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               return {
                 id: s.id || `row_${idx}`,
                 sampleCode: s.sampleCode || `樣品-${idx + 1}`,
+                sampleCount: getSampleCount(s),
                 dia: getDimensionMean(['DIA', '直徑'], 'dia'),
                 bc: getDimensionMean(['BC', '基弧'], 'bc'),
                 ct: getDimensionMean(['CT', '厚度', '中心厚度'], 'ct'),
@@ -344,7 +411,6 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               experimentTitle: exp.title,
               batchNumber: firstSample?.batchNumber || exp.title || '',
               measureDate: dateStr,
-              moldBatchNumber: firstSample?.moldBatchNumber || '',
               operator: firstSample?.operator || exp.operator || '',
               formulationName: firstSample?.formulationName || exp.formulationName || (exp.formulation?.[0]?.materialName || ''),
               prepareTime: '',
@@ -356,6 +422,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
           })
         );
 
+        setLoadedSamplesByExp(samplesMap);
         setAllRecordedDefects(Array.from(sampleDefectCollector));
         setReportBlocks(blocks);
 
@@ -412,6 +479,281 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     return reportBlocks.find(b => b.experimentId === activeExpId) || reportBlocks[0];
   }, [reportBlocks, activeExpId]);
 
+  const fallbackNumericSpecs = useMemo(() => {
+    const out: Partial<Record<CoreMetricKey, { min?: number; max?: number }>> = {};
+    CORE_METRICS.forEach((m) => {
+      const minRaw = fallbackSpecInputs[m.key].min.trim();
+      const maxRaw = fallbackSpecInputs[m.key].max.trim();
+      const minNum = minRaw !== '' ? parseFloat(minRaw) : undefined;
+      const maxNum = maxRaw !== '' ? parseFloat(maxRaw) : undefined;
+      if (
+        (minNum !== undefined && !Number.isNaN(minNum)) ||
+        (maxNum !== undefined && !Number.isNaN(maxNum))
+      ) {
+        out[m.key] = {
+          min: minNum !== undefined && !Number.isNaN(minNum) ? minNum : undefined,
+          max: maxNum !== undefined && !Number.isNaN(maxNum) ? maxNum : undefined,
+        };
+      }
+    });
+    return out;
+  }, [fallbackSpecInputs]);
+
+  // 建立供圖片 A ~ D 使用的上下蓋搭配組合評估紀錄
+  const moldComboRecords = useMemo(() => {
+    return buildMoldComboRecords(
+      experiments,
+      loadedSamplesByExp,
+      loadedProjects,
+      loadedTestItems,
+      comboOverrides,
+      fallbackNumericSpecs
+    );
+  }, [
+    experiments,
+    loadedSamplesByExp,
+    loadedProjects,
+    loadedTestItems,
+    comboOverrides,
+    fallbackNumericSpecs,
+  ]);
+
+  const combosById = useMemo(() => new Map(moldComboRecords.map(r => [r.id, r])), [moldComboRecords]);
+  const moldValues = (experimentId: string, rowId: string) => {
+    const id = experimentId + '__' + rowId;
+    return moldKeys.map(key => comboOverrides[id]?.[key] ?? combosById.get(id)?.[key] ?? '');
+  };
+
+  const reportSubtitle = useMemo(() => {
+    if (reportBlocks.length === 1) {
+      const b = reportBlocks[0];
+      return `${b.experimentTitle}${b.batchNumber ? ` ｜ 批號: ${b.batchNumber}` : ''}${b.measureDate ? ` ｜ 日期: ${b.measureDate}` : ''}`;
+    }
+    return `共彙整 ${reportBlocks.length} 筆實驗 (${moldComboRecords.length} 組上下蓋搭配組合)`;
+  }, [reportBlocks, moldComboRecords.length]);
+
+  const displayMean = (value: number | string) => typeof value === 'number' ? Number(value.toFixed(2)) : value;
+  const meanColor = (block: ReportBlock, row: ReportRow, key: ExportCharKey) => {
+    const value = row[key];
+    const mean = String(value).trim() ? Number(value) : NaN;
+    const metric = key === 'power' ? 'pwr' : key;
+    const combo = combosById.get(block.experimentId + '__' + row.id);
+    const sample = loadedSamplesByExp[block.experimentId]?.find(s => s.id === row.id);
+    const projectId = experiments.find(e => e.id === block.experimentId)?.projectId;
+    const spec = (combo && metric in combo.metrics ? combo.metrics[metric as CoreMetricKey].spec : undefined)
+      ?? resolveMetricSpec(metric, sample, loadedProjects.find(p => p.id === projectId), loadedTestItems, fallbackNumericSpecs);
+    return getStatusCellStyle(judgeValueAgainstSpec(Number.isFinite(mean) ? mean : null, spec)).bg;
+  };
+
+  const [imageBOptions, setImageBOptions] = useState({ defects: false, grades: false });
+  const imageBControls = (
+    <div className="flex gap-3 items-center text-xs text-slate-800 py-1">
+      <strong>圖片 B 附加欄位</strong>
+      {(['defects', 'grades'] as const).map(key => (
+        <label key={key} className="flex items-center gap-1 cursor-pointer">
+          <input type="checkbox" checked={imageBOptions[key]} onChange={e => {
+            const checked = e.target.checked;
+            setImageBOptions(prev => ({ ...prev, [key]: checked }));
+          }} />
+          {key === 'defects' ? '缺陷種類' : '紋路等級'}
+        </label>
+      ))}
+    </div>
+  );
+
+  const chartPreviewHtmlMap = useMemo(() => {
+    return {
+      imageA_dia: generateImageASingleMetricHtml(moldComboRecords, 'dia', { reportSubtitle }),
+      imageA_bc: generateImageASingleMetricHtml(moldComboRecords, 'bc', { reportSubtitle }),
+      imageA_ct: generateImageASingleMetricHtml(moldComboRecords, 'ct', { reportSubtitle }),
+      imageA_pwr: generateImageASingleMetricHtml(moldComboRecords, 'pwr', { reportSubtitle }),
+      imageB: generateImageBAllRawHtml(moldComboRecords, reportSubtitle, {
+        ...imageBOptions,
+        defectColumns: [...new Set(reportBlocks.flatMap(block => block.defectColumns))],
+      }),
+      imageC: generateImageCAllMeansHtml(moldComboRecords, reportSubtitle),
+      imageD: generateImageDQualifiedOnlyHtml(moldComboRecords, reportSubtitle),
+    };
+  }, [moldComboRecords, reportSubtitle, imageBOptions, reportBlocks]);
+
+  // 匯出單一目前預覽分頁之 PNG 圖片
+  type ImageKey = 'originalSummary' | 'imageB' | 'imageC' | 'imageD' | CoreMetricKey;
+  const [layouts, setLayouts] = useState<Partial<Record<ImageKey, 'original' | 'wide'>>>({});
+  const layoutPicker = (keys: ImageKey[], label: string) => {
+    const values = keys.map(key => layouts[key] ?? 'original');
+    const value = values.every(v => v === values[0]) ? values[0] : 'mixed';
+    return (
+      <label className="inline-flex items-center gap-1 text-xs">
+        {label}
+        <select
+          className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-800"
+          value={value}
+          onChange={event => {
+            const next = event.target.value === 'wide' ? 'wide' : 'original';
+            setLayouts(prev => ({ ...prev, ...Object.fromEntries(keys.map(key => [key, next])) }));
+          }}
+        >
+          {value === 'mixed' && <option disabled value="mixed">個別設定</option>}
+          <option value="original">原圖</option>
+          <option value="wide">16:9（1920 × 1080）</option>
+        </select>
+      </label>
+    );
+  };
+  const currentKeys: ImageKey[] = chartViewTab === 'summary' ? ['originalSummary']
+    : chartViewTab === 'imageA' ? (imageAMetricFilter === 'all' ? CORE_METRICS.map(m => m.key) : [imageAMetricFilter])
+    : [chartViewTab];
+  const downloadImage = (key: ImageKey, html: string, filename: string) =>
+    downloadHtmlAsPng(html, filename, 2, layouts[key]);
+
+  const handleQuickDownloadCurrentPng = async () => {
+    const dateTag = new Date().toISOString().split('T')[0];
+    const baseName =
+      reportBlocks.length === 1
+        ? reportBlocks[0].batchNumber || reportBlocks[0].experimentTitle
+        : `共${reportBlocks.length}筆實驗`;
+
+    setIsExportingImages(true);
+    const toastId = toast.loading('正在產生高解析度表格圖片...');
+    try {
+      if (chartViewTab === 'summary') {
+        const targets = previewAllStacked ? reportBlocks : activeBlock ? [activeBlock] : [];
+        for (let i = 0; i < targets.length; i++) {
+          const b = targets[i];
+          const html = `<div style="padding: 16px; background: #FFFFFF; width: 1180px;">${generatePureReportHtml(b, includeSummaryRow)}</div>`;
+          await downloadImage('originalSummary',
+            html,
+            `數據彙整表格圖_${b.batchNumber || b.experimentTitle}_${dateTag}.png`
+          );
+          if (i < targets.length - 1) await new Promise((r) => setTimeout(r, 250));
+        }
+      } else if (chartViewTab === 'imageA') {
+        const metricsToExport =
+          imageAMetricFilter === 'all'
+            ? CORE_METRICS
+            : CORE_METRICS.filter((m) => m.key === imageAMetricFilter);
+        for (let i = 0; i < metricsToExport.length; i++) {
+          const m = metricsToExport[i];
+          const html = generateImageASingleMetricHtml(moldComboRecords, m.key, { reportSubtitle });
+          await downloadImage(m.key, html, `圖片A_${m.label}_原始量測數據表_${baseName}_${dateTag}.png`);
+          if (i < metricsToExport.length - 1) await new Promise((r) => setTimeout(r, 260));
+        }
+      } else if (chartViewTab === 'imageB') {
+        await downloadImage('imageB',
+          chartPreviewHtmlMap.imageB,
+          `圖片B_全部原始數據彙整表_${baseName}_${dateTag}.png`
+        );
+      } else if (chartViewTab === 'imageC') {
+        await downloadImage('imageC',
+          chartPreviewHtmlMap.imageC,
+          `圖片C_全部搭配組合平均值彙整表_${baseName}_${dateTag}.png`
+        );
+      } else if (chartViewTab === 'imageD') {
+        await downloadImage('imageD',
+          chartPreviewHtmlMap.imageD,
+          `圖片D_四項規格皆合格搭配組合表_${baseName}_${dateTag}.png`
+        );
+      }
+      toast.success('表格圖片 (PNG) 下載完成！', { id: toastId });
+    } catch (err: any) {
+      console.error('PNG export failed:', err);
+      toast.error(`匯出圖片失敗: ${err?.message || '請稍後再試'}`, { id: toastId });
+    } finally {
+      setIsExportingImages(false);
+    }
+  };
+
+  // 批次匯出使用者勾選的多種類型表格圖片 (PNG)
+  const handleBatchExportSelectedImages = async () => {
+    const anyChecked = Object.values(selectedImageTypes).some(Boolean);
+    if (!anyChecked) {
+      toast.warning('請至少勾選一項要輸出的表格圖片');
+      return;
+    }
+
+    const dateTag = new Date().toISOString().split('T')[0];
+    const baseName =
+      reportBlocks.length === 1
+        ? reportBlocks[0].batchNumber || reportBlocks[0].experimentTitle
+        : `共${reportBlocks.length}筆實驗`;
+
+    const tasks: { key: ImageKey; label: string; filename: string; getHtml: () => string }[] = [];
+
+    if (selectedImageTypes.originalSummary) {
+      reportBlocks.forEach((b) => {
+        tasks.push({
+          key: 'originalSummary',
+          label: `原本數據彙整表格圖 (${b.experimentTitle})`,
+          filename: `數據彙整表格圖_${b.batchNumber || b.experimentTitle}_${dateTag}.png`,
+          getHtml: () =>
+            `<div style="padding: 16px; background: #FFFFFF; width: 1180px;">${generatePureReportHtml(b, includeSummaryRow)}</div>`,
+        });
+      });
+    }
+
+    if (selectedImageTypes.imageA) {
+      CORE_METRICS.forEach((m) => {
+        tasks.push({
+          key: m.key,
+          label: `圖片 A (${m.label})`,
+          filename: `圖片A_${m.label}_原始量測數據表_${baseName}_${dateTag}.png`,
+          getHtml: () =>
+            generateImageASingleMetricHtml(moldComboRecords, m.key, { reportSubtitle }),
+        });
+      });
+    }
+
+    if (selectedImageTypes.imageB) {
+      tasks.push({
+        key: 'imageB',
+        label: '圖片 B (全部原始數據彙整表)',
+        filename: `圖片B_全部原始數據彙整表_${baseName}_${dateTag}.png`,
+        getHtml: () => chartPreviewHtmlMap.imageB,
+      });
+    }
+
+    if (selectedImageTypes.imageC) {
+      tasks.push({
+        key: 'imageC',
+        label: '圖片 C (全部搭配組合平均值彙整表)',
+        filename: `圖片C_全部搭配組合平均值彙整表_${baseName}_${dateTag}.png`,
+        getHtml: () => chartPreviewHtmlMap.imageC,
+      });
+    }
+
+    if (selectedImageTypes.imageD) {
+      tasks.push({
+        key: 'imageD',
+        label: '圖片 D (四項規格皆合格搭配組合表)',
+        filename: `圖片D_四項規格皆合格搭配組合表_${baseName}_${dateTag}.png`,
+        getHtml: () => chartPreviewHtmlMap.imageD,
+      });
+    }
+
+
+    setIsImageExportModalOpen(false);
+    setIsExportingImages(true);
+    const toastId = toast.loading(`正在依序生成 ${tasks.length} 張高解析度表格圖片...`);
+
+    try {
+      for (let i = 0; i < tasks.length; i++) {
+        toast.loading(`正在生成 (${i + 1}/${tasks.length})：${tasks[i].label}...`, {
+          id: toastId,
+        });
+        await downloadImage(tasks[i].key, tasks[i].getHtml(), tasks[i].filename);
+        if (i < tasks.length - 1) {
+          await new Promise((r) => setTimeout(r, 280));
+        }
+      }
+      toast.success(`已成功生成並下載 ${tasks.length} 組表格圖片！`, { id: toastId });
+    } catch (err: any) {
+      console.error('Batch PNG export error:', err);
+      toast.error(`生成表格圖片失敗: ${err?.message || '請重試'}`, { id: toastId });
+    } finally {
+      setIsExportingImages(false);
+    }
+  };
+
   // 下拉選單候選清單：嚴格僅列出「基礎資料設定」中的「缺陷與等級定義」，沒出現在基礎資料設定中的缺陷不用列出來 (滿足用戶需求 1)
   const candidateDefectList = useMemo(() => {
     const list: CandidateDefect[] = [];
@@ -462,30 +804,6 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     }));
   };
 
-  // 修改缺陷數量儲存格
-  const handleUpdateDefectCount = (expId: string, rowId: string, defName: string, count: number) => {
-    setReportBlocks(prev => prev.map(block => {
-      if (block.experimentId === expId) {
-        return {
-          ...block,
-          rows: block.rows.map(row => {
-            if (row.id === rowId) {
-              return {
-                ...row,
-                defects: {
-                  ...row.defects,
-                  [defName]: count
-                }
-              };
-            }
-            return row;
-          })
-        };
-      }
-      return block;
-    }));
-  };
-
   // 新增缺陷種類欄位
   const handleSelectDefectColumn = (expId: string, defName: string) => {
     const cleanName = defName.trim();
@@ -502,7 +820,12 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
           defectColumns: [...block.defectColumns, cleanName],
           rows: block.rows.map(r => ({
             ...r,
-            defects: { ...r.defects, [cleanName]: 0 }
+            defects: {
+              ...r.defects,
+              [cleanName]: r.defects[cleanName] ?? sampleDefectCount(
+                loadedSamplesByExp[expId]?.find(sample => sample.id === r.id), cleanName
+              )
+            }
           }))
         };
       }
@@ -607,6 +930,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
     return {
       sampleCode: '平均 / 總計',
+      sampleCount: rows.reduce((total, row) => total + (row.sampleCount ?? 0), 0) || '—',
       dia: calcAvg('dia'),
       bc: calcAvg('bc'),
       ct: calcAvg('ct'),
@@ -647,14 +971,30 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     const charCount = visibleCharCols.length;
     const defectCount = visibleDefectCols.length;
     const gradeCount = showGrades ? 3 : 0;
-    const rawDataCols = 1 + charCount + defectCount + gradeCount; // 1 為「樣品」欄
+    const rawDataCols = moldKeys.length + 1 + charCount + defectCount + gradeCount;
     const gridCols = Math.max(8, rawDataCols);
 
     const dataSegments = distributeGridSpans(gridCols, rawDataCols);
-    const sampleSeg = dataSegments[0];
-    const charSegs = dataSegments.slice(1, 1 + charCount);
-    const defectSegs = dataSegments.slice(1 + charCount, 1 + charCount + defectCount);
-    const gradeSegs = dataSegments.slice(1 + charCount + defectCount);
+    // 依資料欄分配寬度，跨格時平分，避免輸入框或合併表頭影響欄寬。
+    const widths = [
+      112, 76, 112, 76, 64,
+      ...visibleCharCols.map(() => 78),
+      ...visibleDefectCols.map(() => 60),
+      ...Array<number>(gradeCount).fill(64),
+    ];
+    const minWidth = widths.reduce((sum, w) => sum + w, 0);
+    const gridWidths = dataSegments.flatMap(({ span }, i) =>
+      Array<number>(span).fill(widths[i] / span)
+    );
+    const columnWidths = gridWidths.map(w => (100 * w / minWidth) + '%');
+    const moldSegs = dataSegments.slice(0, moldKeys.length);
+    const end = moldSegs[moldSegs.length - 1].end;
+    const countSeg = dataSegments[moldKeys.length];
+    const sampleSeg = { start: 0, end, span: end + 1, moldSegs, countSeg };
+    const rest = dataSegments.slice(moldKeys.length + 1);
+    const charSegs = rest.slice(0, charCount);
+    const defectSegs = rest.slice(charCount, charCount + defectCount);
+    const gradeSegs = rest.slice(charCount + defectCount);
 
     const sumSpan = (segs: { span: number }[]) => segs.reduce((s, x) => s + x.span, 0);
 
@@ -667,6 +1007,9 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       gradeCount,
       rawDataCols,
       gridCols,
+      columnWidths,
+      gridWidths,
+      minWidth,
       dataSegments,
       sampleSeg,
       charSegs,
@@ -743,18 +1086,17 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
     // 2. 表頭第一列 & 第二列
     const segments = getHeaderSegments(gridCols);
+    const topSegments = distributeGridSpans(gridCols, 6);
 
     const r1 = new Array(gridCols).fill('');
-    r1[segments[0].start] = '生產批號';
-    r1[segments[1].start] = block.batchNumber || '';
-    r1[segments[2].start] = '量測日期:';
-    r1[segments[3].start] = block.measureDate || '';
-    r1[segments[4].start] = '模具批號';
-    r1[segments[5].start] = block.moldBatchNumber || '';
-    r1[segments[6].start] = '檢測人員:';
-    r1[segments[7].start] = block.operator || '';
+    r1[topSegments[0].start] = '生產批號';
+    r1[topSegments[1].start] = block.batchNumber || '';
+    r1[topSegments[2].start] = '量測日期:';
+    r1[topSegments[3].start] = block.measureDate || '';
+    r1[topSegments[4].start] = '檢測人員:';
+    r1[topSegments[5].start] = block.operator || '';
     data.push(r1);
-    addSegmentMerges(startRow + 1, segments);
+    addSegmentMerges(startRow + 1, topSegments);
 
     const r2 = new Array(gridCols).fill('');
     r2[segments[0].start] = '材料名稱/批次';
@@ -772,7 +1114,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     const r3 = new Array(gridCols).fill('');
     const r3Idx = startRow + 3;
     if (sampleSeg.span > 1) {
-      merges.push({ s: { r: r3Idx, c: sampleSeg.start }, e: { r: r3Idx, c: sampleSeg.end } });
+      merges.push({ s: { r: r3Idx, c: sampleSeg.start }, e: { r: r3Idx, c: sampleSeg.countSeg.end } });
     }
     if (charCount > 0) {
       const startC = charSegs[0].start;
@@ -815,7 +1157,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
     // 4. 表格細項表頭 (Row 4):
     const r4Headers: string[] = [
-      '樣品',
+      ...moldLabels, '樣本數',
       ...visibleCharCols.map(c => c.excelHeader),
       ...visibleDefectCols,
       ...(showGrades ? ['A級\n合格片', 'B級\n合格片', 'C級\n不良片'] : []),
@@ -832,7 +1174,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
     block.rows.forEach((r) => {
       const rowIdx = startRow + data.length;
       const vals: any[] = [
-        r.sampleCode,
+        ...moldValues(block.experimentId, r.id), r.sampleCount ?? '—',
         ...visibleCharCols.map(c => formatVal(r[c.key])),
         ...visibleDefectCols.map(dName => formatVal(r.defects?.[dName] ?? 0)),
         ...(showGrades ? [formatVal(r.gradeA), formatVal(r.gradeB), formatVal(r.gradeC)] : []),
@@ -845,7 +1187,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       const rowIdx = startRow + data.length;
       const sum = calculateBlockSummary(block.rows, visibleDefectCols);
       const sumVals: any[] = [
-        sum.sampleCode,
+        sum.sampleCode, '', '', '', sum.sampleCount,
         ...visibleCharCols.map(c => sum[c.key]),
         ...visibleDefectCols.map(dName => sum.defects[dName] ?? 0),
         ...(showGrades ? [sum.gradeA, sum.gradeB, sum.gradeC] : []),
@@ -853,15 +1195,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       data.push(buildSegmentedRow(sumVals, rowIdx));
     }
 
-    // Dynamic Excel column widths matching gridCols
-    const colWidths: { wch: number }[] = new Array(gridCols).fill({ wch: 10 });
-    dataSegments.forEach((seg, idx) => {
-      const targetTotalWch = idx === 0 ? 14 : idx > charCount + defectCount ? 11 : 10;
-      const perGridWch = Math.max(8, Math.ceil(targetTotalWch / seg.span));
-      for (let c = seg.start; c <= seg.end; c++) {
-        colWidths[c] = { wch: perGridWch };
-      }
-    });
+    const colWidths = layout.gridWidths.map(w => ({ wch: Math.ceil(w / 7) }));
 
     return { data, merges, rowCount: data.length, totalCols: gridCols, colWidths };
   };
@@ -966,12 +1300,14 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
       defectGroupSpan,
       gradeGroupSpan,
     } = layout;
-    const segments = getHeaderSegments(gridCols);
+    const segments = headerPairs(4);
+    const topSegments = headerPairs(3);
     const sum = includeSummary ? calculateBlockSummary(block.rows, visibleDefectCols) : null;
 
     return `
       <div style="font-family: Arial, 'Microsoft JhengHei', '微軟正黑體', sans-serif; font-size: 11px; color: #000000; background: #ffffff; width: 100%; max-width: 1180px; margin: 0 auto; box-sizing: border-box;">
-        <table style="width: 100%; border-collapse: collapse; border: 2px solid #000000; text-align: center; font-size: 11px; table-layout: auto;">
+        <table style="width: 100%; border-collapse: collapse; border: 2px solid #000000; text-align: center; font-size: 11px; table-layout: fixed; overflow-wrap: anywhere;">
+          <colgroup>${layout.columnWidths.map(width => `<col style="width:${width}">`).join('')}</colgroup>
           <tbody>
             <!-- 大標題數據彙整：粗外框線 -->
             <tr>
@@ -981,32 +1317,34 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
             </tr>
 
             <!-- 表頭第一列 -->
-            <tr>
-              <td colspan="${segments[0].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">生產批號</td>
-              <td colspan="${segments[1].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; font-weight: bold; line-height: 1.2;">${block.batchNumber || ''}</td>
-              <td colspan="${segments[2].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">量測日期:</td>
-              <td colspan="${segments[3].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.measureDate || ''}</td>
-              <td colspan="${segments[4].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">模具批號</td>
-              <td colspan="${segments[5].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.moldBatchNumber || ''}</td>
-              <td colspan="${segments[6].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">檢測人員:</td>
-              <td colspan="${segments[7].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.operator || ''}</td>
-            </tr>
+            <tr><td colspan="${gridCols}" style="padding:0;border:0!important">
+              <table style="width:100%;table-layout:fixed;border-collapse:collapse;border:0!important;font:inherit"><tbody><tr>
+              <td style="width:${topSegments[0]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">生產批號</td>
+              <td style="width:${topSegments[1]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; font-weight: bold; line-height: 1.2;">${block.batchNumber || ''}</td>
+              <td style="width:${topSegments[2]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">量測日期:</td>
+              <td style="width:${topSegments[3]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.measureDate || ''}</td>
+              <td style="width:${topSegments[4]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">檢測人員:</td>
+              <td style="width:${topSegments[5]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.operator || ''}</td>
+              </tr></tbody></table>
+            </td></tr>
 
             <!-- 表頭第二列 -->
-            <tr>
-              <td colspan="${segments[0].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">材料名稱/批次</td>
-              <td colspan="${segments[1].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.formulationName || ''}</td>
-              <td colspan="${segments[2].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">配置時間</td>
-              <td colspan="${segments[3].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.prepareTime || ''}</td>
-              <td colspan="${segments[4].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">固化設備</td>
-              <td colspan="${segments[5].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.curingEquipment || ''}</td>
-              <td colspan="${segments[6].span}" style="border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">固化能量</td>
-              <td colspan="${segments[7].span}" style="border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.curingEnergy || ''}</td>
-            </tr>
+            <tr><td colspan="${gridCols}" style="padding:0;border:0!important">
+              <table style="width:100%;table-layout:fixed;border-collapse:collapse;border:0!important;font:inherit"><tbody><tr>
+              <td style="width:${segments[0]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">材料名稱/批次</td>
+              <td style="width:${segments[1]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.formulationName || ''}</td>
+              <td style="width:${segments[2]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">配置時間</td>
+              <td style="width:${segments[3]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.prepareTime || ''}</td>
+              <td style="width:${segments[4]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">固化設備</td>
+              <td style="width:${segments[5]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.curingEquipment || ''}</td>
+              <td style="width:${segments[6]}; border: 1px solid #000000; font-weight: bold; background: #f8fafc; padding: 3px 4px; text-align: center; vertical-align: middle; line-height: 1.2;">固化能量</td>
+              <td style="width:${segments[7]}; border: 1px solid #000000; text-align: center; vertical-align: middle; padding: 3px 6px; line-height: 1.2;">${block.curingEnergy || ''}</td>
+              </tr></tbody></table>
+            </td></tr>
 
             <!-- 大分類標題 (Row 3) -->
             <tr style="border-top: 2px solid #000000;">
-              <th colspan="${sampleSeg.span}" style="border: 1px solid #000000; background: #ffffff; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;"></th>
+              <th colspan="${sampleSeg.span + sampleSeg.countSeg.span}" style="border: 1px solid #000000; background: #ffffff; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;"></th>
               ${charGroupSpan > 0 ? `<th colspan="${charGroupSpan}" style="border: 1px solid #000000; font-weight: bold; background: #ffffff; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">鏡 片 特 性</th>` : ''}
               ${defectGroupSpan > 0 ? `<th colspan="${defectGroupSpan}" style="border: 1px solid #000000; font-weight: bold; background: #ffffff; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">鏡 片 缺 陷</th>` : ''}
               ${gradeGroupSpan > 0 ? `<th colspan="${gradeGroupSpan}" style="border: 1px solid #000000; font-weight: bold; background: #d8b4fe; color: #3b0764; font-size: 11px; text-align: center; vertical-align: middle; padding: 3px 2px; line-height: 1.2;">依出貨標準分級</th>` : ''}
@@ -1014,7 +1352,8 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
             <!-- 欄位細稱 (Row 4) -->
             <tr style="background: #ffffff; font-weight: bold;">
-              <th colspan="${sampleSeg.span}" style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">樣品</th>
+              ${moldLabels.map((label,i) => `<th colspan="${sampleSeg.moldSegs[i].span}" style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">${label}</th>`).join('')}
+              <th colspan="${sampleSeg.countSeg.span}" style="border:1px solid #000;padding:2px">樣本數</th>
               ${visibleCharCols.map((c, idx) => `<th colspan="${charSegs[idx].span}" style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">${c.label}<br><span style="font-size: 9px; font-weight: normal;">${c.unit}</span></th>`).join('')}
               ${visibleDefectCols.map((d, idx) => `<th colspan="${defectSegs[idx].span}" style="border: 1px solid #000000; padding: 2px 2px; text-align: center; vertical-align: middle; line-height: 1.15;">${d}</th>`).join('')}
               ${showGrades ? `
@@ -1030,8 +1369,9 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               const purpleBg = idx % 2 === 1 ? '#e9d5ff' : '#ede9fe';
               return `
                 <tr style="background: ${rowBg};">
-                  <td colspan="${sampleSeg.span}" style="border: 1px solid #000000; font-weight: bold; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.sampleCode || ''}</td>
-                  ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r[c.key] ?? '-'}</td>`).join('')}
+                  ${moldValues(block.experimentId, r.id).map((v,i) => `<td colspan="${sampleSeg.moldSegs[i].span}" style="border: 1px solid #000000; font-weight: bold; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${escapeHtml(v)}</td>`).join('')}
+                  <td colspan="${sampleSeg.countSeg.span}" style="border:1px solid #000;padding:3px 2px">${r.sampleCount ?? "—"}</td>
+                  ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="background:${meanColor(block, r, c.key)}; border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${escapeHtml(displayMean(r[c.key]))}</td>`).join('')}
                   ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.defects[d] ?? 0}</td>`).join('')}
                   ${showGrades ? `
                     <td colspan="${gradeSegs[0].span}" style="border: 1px solid #000000; font-weight: bold; background: ${purpleBg}; color: #15803d; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${r.gradeA ?? 0}</td>
@@ -1046,6 +1386,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
             ${sum ? `
               <tr style="background: #fef3c7; font-weight: bold; border-top: 2px solid #000000; border-bottom: 2px solid #000000;">
                 <td colspan="${sampleSeg.span}" style="border: 1px solid #000000; color: #78350f; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.sampleCode}</td>
+                <td colspan="${sampleSeg.countSeg.span}" style="border:1px solid #000;padding:3px 2px">${sum.sampleCount}</td>
                 ${visibleCharCols.map((c, cIdx) => `<td colspan="${charSegs[cIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum[c.key]}</td>`).join('')}
                 ${visibleDefectCols.map((d, dIdx) => `<td colspan="${defectSegs[dIdx].span}" style="border: 1px solid #000000; padding: 3px 2px; text-align: center; vertical-align: middle; line-height: 1.2;">${sum.defects[d] ?? 0}</td>`).join('')}
                 ${showGrades ? `
@@ -1376,6 +1717,22 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               {isFullScreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
             </button>
 
+            {/* 生成表格圖片 (PNG) 多選匯出按鈕 */}
+            <button
+              type="button"
+              onClick={() => setIsImageExportModalOpen(true)}
+              disabled={isExportingImages}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 bg-gradient-to-r from-indigo-600 to-brand-600 text-white rounded-xl text-xs font-bold hover:brightness-105 transition-all shadow-md shadow-indigo-100 cursor-pointer disabled:opacity-50"
+              title="選擇輸出原本數據彙整表格圖及圖片 A ~ D (PNG)"
+            >
+              {isExportingImages ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <ImageIcon className="w-4 h-4" />
+              )}
+              生成表格圖片 (A~D)
+            </button>
+
             {/* A4 橫向 PDF 匯出按鈕 */}
             <button
               type="button"
@@ -1419,7 +1776,208 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
           </div>
         </div>
 
-        {/* 輸出檢測項目勾選工具列 (未勾選項目不顯示且不匯出至 Excel / PDF / 列印) */}
+        {/* 表格圖片類型切換列：原本數據彙整表 + 圖片 A ~ D */}
+        <div className="px-5 py-2 bg-slate-800 text-white flex flex-wrap items-center justify-between gap-2 print:hidden shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-bold text-slate-300 mr-1">
+              圖表模式切換：
+            </span>
+            {[
+              { id: 'summary', label: '原本數據彙整表' },
+              { id: 'imageA', label: '圖片 A：各項原始量測表 (4張)' },
+              { id: 'imageB', label: '圖片 B：全部原始數據長圖' },
+              { id: 'imageC', label: '圖片 C：全部組合平均值表' },
+              { id: 'imageD', label: '圖片 D：四項皆合格組合表' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setChartViewTab(tab.id as any)}
+                className={cn(
+                  "px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer",
+                  chartViewTab === tab.id
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "bg-slate-700/70 text-slate-200 hover:bg-slate-700"
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowComboEditor(!showComboEditor)}
+              className={cn(
+                "px-2.5 py-1 rounded-lg text-xs font-bold border transition-all cursor-pointer flex items-center gap-1",
+                showComboEditor
+                  ? "bg-amber-400 text-slate-950 border-amber-300"
+                  : "bg-slate-700 text-slate-100 border-slate-600 hover:bg-slate-600"
+              )}
+              title="檢視或微調上下蓋模具批次、穴號、度數與預設規格"
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              模具批次穴號 & 規格微調
+            </button>
+
+            {layoutPicker(currentKeys, "PNG 排版")}
+            <button
+              type="button"
+              onClick={handleQuickDownloadCurrentPng}
+              disabled={isExportingImages}
+              className="px-3 py-1 rounded-lg text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-all cursor-pointer flex items-center gap-1 disabled:opacity-50"
+              title="立即將目前預覽的表格下載為高解析度 PNG 圖片"
+            >
+              <Download className="w-3.5 h-3.5" />
+              下載目前圖片 (PNG)
+            </button>
+          </div>
+        </div>
+
+        {/* 摺疊式：上下蓋搭配組合欄位確認 & 預設規格補充面板 */}
+        {showComboEditor && (
+          <div className="px-5 py-3 bg-amber-50/70 border-b border-amber-200 space-y-3 print:hidden shrink-0 max-h-[260px] overflow-y-auto">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-slate-800">
+                上下蓋模具搭配欄位 & 預設規格補充（自動解析自樣品模具批號與樣品規格設定，可直接修改即時更新圖表）
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                {CORE_METRICS.map((m) => (
+                  <div key={m.key} className="flex items-center gap-1 bg-white px-2 py-1 rounded-lg border border-slate-200">
+                    <span className="font-bold text-slate-700">{m.label} 預設規格:</span>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="下限"
+                      value={fallbackSpecInputs[m.key].min}
+                      onChange={(e) =>
+                        setFallbackSpecInputs((prev) => ({
+                          ...prev,
+                          [m.key]: { ...prev[m.key], min: e.target.value },
+                        }))
+                      }
+                      className="w-14 px-1 py-0.5 text-center border border-slate-200 rounded font-mono text-[11px]"
+                    />
+                    <span>~</span>
+                    <input
+                      type="number"
+                      step="any"
+                      placeholder="上限"
+                      value={fallbackSpecInputs[m.key].max}
+                      onChange={(e) =>
+                        setFallbackSpecInputs((prev) => ({
+                          ...prev,
+                          [m.key]: { ...prev[m.key], max: e.target.value },
+                        }))
+                      }
+                      className="w-14 px-1 py-0.5 text-center border border-slate-200 rounded font-mono text-[11px]"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {moldComboRecords.length > 0 && (
+              <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
+                <table className="w-full text-xs text-center border-collapse">
+                  <thead className="bg-slate-700 text-white font-bold">
+                    <tr>
+                      <th className="py-1.5 px-2 border-r border-slate-600">原始樣品編號</th>
+                      <th className="py-1.5 px-2 border-r border-slate-600">上蓋批次</th>
+                      <th className="py-1.5 px-2 border-r border-slate-600">上蓋穴號</th>
+                      <th className="py-1.5 px-2 border-r border-slate-600">下蓋批次</th>
+                      <th className="py-1.5 px-2 border-r border-slate-600">下蓋度數</th>
+                      <th className="py-1.5 px-2 border-r border-slate-600">生效規格 (DIA / BC / CT / PWR)</th>
+                      <th className="py-1.5 px-2">目前判定</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {moldComboRecords.map((rec) => {
+                      const st = getStatusCellStyle(rec.finalStatus);
+                      return (
+                        <tr key={rec.id} className="hover:bg-slate-50">
+                          <td className="py-1 px-2 border-r font-bold text-slate-700">{rec.sampleCode}</td>
+                          <td className="py-1 px-1.5 border-r">
+                            <input
+                              type="text"
+                              value={comboOverrides[rec.id]?.upperBatch ?? rec.upperBatch}
+                              onChange={(e) =>
+                                setComboOverrides((prev) => ({
+                                  ...prev,
+                                  [rec.id]: { ...prev[rec.id], upperBatch: e.target.value },
+                                }))
+                              }
+                              className="w-24 px-1.5 py-0.5 text-center border border-slate-200 rounded font-bold"
+                            />
+                          </td>
+                          <td className="py-1 px-1.5 border-r">
+                            <input
+                              type="text"
+                              value={comboOverrides[rec.id]?.upperCavity ?? rec.upperCavity}
+                              onChange={(e) =>
+                                setComboOverrides((prev) => ({
+                                  ...prev,
+                                  [rec.id]: { ...prev[rec.id], upperCavity: e.target.value },
+                                }))
+                              }
+                              className="w-16 px-1.5 py-0.5 text-center border border-slate-200 rounded font-bold"
+                            />
+                          </td>
+                          <td className="py-1 px-1.5 border-r">
+                            <input
+                              type="text"
+                              value={comboOverrides[rec.id]?.lowerBatch ?? rec.lowerBatch}
+                              onChange={(e) =>
+                                setComboOverrides((prev) => ({
+                                  ...prev,
+                                  [rec.id]: { ...prev[rec.id], lowerBatch: e.target.value },
+                                }))
+                              }
+                              className="w-24 px-1.5 py-0.5 text-center border border-slate-200 rounded"
+                            />
+                          </td>
+                          <td className="py-1 px-1.5 border-r">
+                            <input
+                              type="text"
+                              value={comboOverrides[rec.id]?.lowerPower ?? rec.lowerPower}
+                              onChange={(e) =>
+                                setComboOverrides((prev) => ({
+                                  ...prev,
+                                  [rec.id]: { ...prev[rec.id], lowerPower: e.target.value },
+                                }))
+                              }
+                              className="w-20 px-1.5 py-0.5 text-center border border-slate-200 rounded font-bold"
+                            />
+                          </td>
+                          <td className="py-1 px-2 border-r text-[11px] text-slate-500 font-mono">
+                            {CORE_METRICS.map(
+                              (m) => `${m.label}[${formatSpecRangeText(rec.metrics[m.key].spec)}]`
+                            ).join(' ｜ ')}
+                          </td>
+                          <td
+                            className="py-1 px-2 font-bold"
+                            style={{ backgroundColor: st.bg, color: st.color }}
+                          >
+                            {rec.finalStatus === 'pass'
+                              ? '合格'
+                              : rec.finalStatus === 'fail'
+                                ? `不合格 (${rec.failedItems.join(',')})`
+                                : `無法判定 (缺:${rec.missingItems.join(',')})`}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 網底顏色圖例與檢視專屬列 */}
+        {chartViewTab === 'summary' ? (
+        /* 輸出檢測項目勾選工具列 (未勾選項目不顯示且不匯出至 Excel / PDF / 列印) */
         <div className="px-5 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 print:hidden shrink-0">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-xs font-bold text-slate-700 mr-1 flex items-center gap-1">
@@ -1492,11 +2050,63 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
             >
               僅勾選有數據項
             </button>
+          <div className="flex gap-3 text-xs">
+            {['合格','不合格','未測或無規格'].map((label,i) => (
+              <span key={label} className="px-2 py-1 rounded text-black" style={{backgroundColor: [SUMMARY_COLORS.passBg, SUMMARY_COLORS.failBg, SUMMARY_COLORS.unknownBg][i]}}>{label}</span>
+            ))}
+          </div>
           </div>
         </div>
+        ) : (
+        <div className="px-5 py-2 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden shrink-0">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-bold text-slate-700">規格判定網底說明：</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3.5 h-3.5 rounded border border-slate-300 inline-block" style={{ backgroundColor: SUMMARY_COLORS.passBg }} />
+              <span className="font-semibold text-slate-700">合格 (#D9EAD3)</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3.5 h-3.5 rounded border border-slate-300 inline-block" style={{ backgroundColor: SUMMARY_COLORS.failBg }} />
+              <span className="font-semibold text-slate-700">不合格 (#F4CCCC)</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3.5 h-3.5 rounded border border-slate-300 inline-block" style={{ backgroundColor: SUMMARY_COLORS.unknownBg }} />
+              <span className="font-semibold text-slate-700">缺少數據或無法判定 (#E7E6E6)</span>
+            </span>
+          </div>
+
+          {chartViewTab === 'imageB' && imageBControls}
+          {chartViewTab === 'imageA' && (
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-500 font-bold">預覽項目：</span>
+              {[
+                { key: 'all', label: '全部四張 (DIA/BC/CT/PWR)' },
+                { key: 'dia', label: 'DIA' },
+                { key: 'bc', label: 'BC' },
+                { key: 'ct', label: 'CT' },
+                { key: 'pwr', label: 'PWR' },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setImageAMetricFilter(opt.key as any)}
+                  className={cn(
+                    "px-2.5 py-0.5 rounded-md font-bold border transition-all cursor-pointer",
+                    imageAMetricFilter === opt.key
+                      ? "bg-slate-800 text-white border-slate-800"
+                      : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        )}
 
         {/* Experiment Navigation Tabs (多筆實驗時顯示) */}
-        {reportBlocks.length > 1 && (
+        {chartViewTab === 'summary' && reportBlocks.length > 1 && (
           <div className="px-5 py-2 bg-slate-100/70 border-b border-slate-200 flex items-center justify-between gap-3 overflow-x-auto print:hidden shrink-0">
             <div className="flex items-center gap-2">
               <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider shrink-0">
@@ -1555,8 +2165,81 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               <Info className="w-10 h-10 mx-auto mb-2 opacity-50" />
               <p>查無樣品資料</p>
             </div>
+          ) : chartViewTab !== 'summary' ? (
+            <div className="space-y-6">
+              {chartViewTab === 'imageA' && (
+                <div className="flex flex-wrap items-start gap-4">
+                  {(imageAMetricFilter === 'all'
+                    ? CORE_METRICS
+                    : CORE_METRICS.filter((m) => m.key === imageAMetricFilter)
+                  ).map((m) => (
+                    <div
+                      key={m.key}
+                      className={cn("max-w-full bg-white rounded-2xl border border-slate-200 shadow-sm p-2 overflow-x-auto",
+                        layouts[m.key] === 'wide' ? "w-full min-w-0 flex-auto lg:w-[calc(50%-0.5rem)]" : "w-fit flex-none")}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        {layoutPicker([m.key], m.label)}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const dateTag = new Date().toISOString().split('T')[0];
+                            const baseName =
+                              reportBlocks.length === 1
+                                ? reportBlocks[0].batchNumber || reportBlocks[0].experimentTitle
+                                : `共${reportBlocks.length}筆實驗`;
+                            await downloadImage(m.key,
+                              generateImageASingleMetricHtml(moldComboRecords, m.key, {
+                                reportSubtitle,
+                              }),
+                              `圖片A_${m.label}_原始量測數據表_${baseName}_${dateTag}.png`
+                            );
+                            toast.success(`已下載 圖片 A (${m.label})`);
+                          }}
+                          className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          單獨下載 {m.label} 表格圖片 (PNG)
+                        </button>
+                      </div>
+                      {layouts[m.key] === 'wide' ? (
+                        <LandscapePreview title={m.label} html={chartPreviewHtmlMap[`imageA_${m.key}`]} />
+                      ) : (
+                        <div dangerouslySetInnerHTML={{ __html: chartPreviewHtmlMap[`imageA_${m.key}`] }} />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {chartViewTab !== 'imageA' && (
+                <div className={cn("bg-white rounded-2xl border border-slate-200 shadow-sm p-3 overflow-x-auto",
+                  chartViewTab === 'imageB' && layouts.imageB !== 'wide' && "w-fit max-w-full")}>
+                  {layouts[chartViewTab] === 'wide' ? (
+                    <LandscapePreview title={chartViewTab} html={chartPreviewHtmlMap[chartViewTab]} />
+                  ) : (
+                    <div dangerouslySetInnerHTML={{ __html: chartPreviewHtmlMap[chartViewTab] }} />
+                  )}
+                </div>
+              )}
+            </div>
           ) : (
             (previewAllStacked ? reportBlocks : [activeBlock]).map((block, bIdx) => {
+              if (layouts.originalSummary === 'wide') {
+                return (
+                  <div key={block.experimentId} className="mb-6 rounded-2xl border border-slate-200 bg-white p-3">
+                    <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-700">
+                      <strong>{block.experimentTitle}</strong>
+                      <button type="button" className="rounded border px-3 py-1"
+                        onClick={() => setLayouts(prev => ({ ...prev, originalSummary: 'original' }))}>
+                        切回原圖編輯
+                      </button>
+                    </div>
+                    <LandscapePreview title={block.experimentTitle}
+                      html={`<div style="padding: 16px; background: #FFFFFF; width: 1180px;">${generatePureReportHtml(block, includeSummaryRow)}</div>`} />
+                  </div>
+                );
+              }
               const layout = getBlockColumnLayout(block);
               const {
                 visibleCharCols,
@@ -1572,7 +2255,8 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                 gradeGroupSpan,
               } = layout;
               const totalCols = gridCols;
-              const segments = getHeaderSegments(totalCols);
+              const segments = headerPairs(4);
+              const topSegments = headerPairs(3);
 
               return (
                 <div 
@@ -1701,7 +2385,13 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
                   {/* 報表表格：w-full 填滿預覽窗格，右側不再出現空白斷層 (徹底解決用戶需求 3) */}
                   <div className="overflow-x-auto w-full">
-                    <table className="w-full min-w-[1020px] border-collapse text-center text-xs border-2 border-slate-900 bg-white">
+                    <table
+                      className="w-full table-fixed border-collapse text-center text-xs border-2 border-slate-900 bg-white"
+                      style={{ minWidth: Math.max(900, layout.minWidth) }}
+                    >
+                      <colgroup>
+                        {layout.columnWidths.map((width, i) => <col key={i} style={{ width }} />)}
+                      </colgroup>
                       <tbody>
                         {/* 大標題：數 據 彙 整 (粗框線) */}
                         <tr className="border-b-2 border-slate-900">
@@ -1714,187 +2404,193 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                         </tr>
 
                         {/* 表頭第 1 列 */}
-                        <tr className="border-b border-slate-900 h-8">
-                          <td 
-                            colSpan={segments[0].span} 
-                            className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1 relative group cursor-help"
-                            title="批號定義：日期+第幾組實驗定義 EX:20261013-1"
-                          >
-                            <div className="flex items-center justify-center gap-1">
-                              <span>生產批號</span>
-                              <Info className="w-3 h-3 text-slate-400 print:hidden" />
-                            </div>
-                            {/* 浮動提示泡泡 (滿足用戶需求 3) */}
-                            <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                              <span>[批號定義：日期+第幾組實驗定義 EX:20261013-1]</span>
-                              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-slate-900"></div>
-                            </div>
-                          </td>
-                          <td 
-                            colSpan={segments[1].span} 
-                            className="border-r border-slate-900 px-1 text-left relative group"
-                          >
-                            <input 
-                              type="text"
-                              value={block.batchNumber}
-                              onChange={(e) => handleUpdateHeader(block.experimentId, 'batchNumber', e.target.value)}
-                              placeholder="生產批號 (EX: 20261013-1)"
-                              title="[批號定義：日期+第幾組實驗定義 EX:20261013-1]"
-                              className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 font-bold text-slate-900 text-xs"
-                            />
-                            {/* 輸入框浮動提示泡泡 (滿足用戶需求 3) */}
-                            <div className="absolute left-3 bottom-full mb-1.5 hidden group-hover:flex group-focus-within:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                              <span>[批號定義：日期+第幾組實驗定義 EX:20261013-1]</span>
-                              <div className="absolute top-full left-6 border-4 border-transparent border-t-slate-900"></div>
-                            </div>
-                          </td>
-                          <td colSpan={segments[2].span} className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1">量測日期:</td>
-                          <td colSpan={segments[3].span} className="border-r border-slate-900 px-1 text-left">
-                            <input 
-                              type="text"
-                              value={block.measureDate}
-                              onChange={(e) => handleUpdateHeader(block.experimentId, 'measureDate', e.target.value)}
-                              placeholder="YYYY-MM-DD"
-                              className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
-                            />
-                          </td>
-                          <td colSpan={segments[4].span} className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1">模具批號</td>
-                          <td colSpan={segments[5].span} className="border-r border-slate-900 px-1 text-left">
-                            <input 
-                              type="text"
-                              value={block.moldBatchNumber}
-                              onChange={(e) => handleUpdateHeader(block.experimentId, 'moldBatchNumber', e.target.value)}
-                              placeholder="模具批號"
-                              className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
-                            />
-                          </td>
-                          <td colSpan={segments[6].span} className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1">檢測人員:</td>
-                          <td colSpan={segments[7].span} className="px-1 text-left">
-                            <input 
-                              type="text"
-                              value={block.operator}
-                              onChange={(e) => handleUpdateHeader(block.experimentId, 'operator', e.target.value)}
-                              placeholder="檢測人員"
-                              className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
-                            />
+                        <tr className="border-b border-slate-900">
+                          <td colSpan={totalCols} className="p-0">
+                            <table className="w-full table-fixed border-collapse text-xs">
+                              <tbody>
+                                <tr className="h-8">
+                                  <td
+                                    style={{ width: topSegments[0] }}
+                                    className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1 relative group cursor-help"
+                                    title="批號定義：日期+第幾組實驗定義 EX:20261013-1"
+                                  >
+                                    <div className="flex items-center justify-center gap-1">
+                                      <span>生產批號</span>
+                                      <Info className="w-3 h-3 text-slate-400 print:hidden" />
+                                    </div>
+                                    {/* 浮動提示泡泡 (滿足用戶需求 3) */}
+                                    <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                                      <span>[批號定義：日期+第幾組實驗定義 EX:20261013-1]</span>
+                                      <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-slate-900"></div>
+                                    </div>
+                                  </td>
+                                  <td
+                                    style={{ width: topSegments[1] }}
+                                    className="border-r border-slate-900 px-1 text-left relative group"
+                                  >
+                                    <input
+                                      type="text"
+                                      value={block.batchNumber}
+                                      onChange={(e) => handleUpdateHeader(block.experimentId, 'batchNumber', e.target.value)}
+                                      placeholder="生產批號 (EX: 20261013-1)"
+                                      title="[批號定義：日期+第幾組實驗定義 EX:20261013-1]"
+                                      className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 font-bold text-slate-900 text-xs"
+                                    />
+                                    {/* 輸入框浮動提示泡泡 (滿足用戶需求 3) */}
+                                    <div className="absolute left-3 bottom-full mb-1.5 hidden group-hover:flex group-focus-within:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                                      <span>[批號定義：日期+第幾組實驗定義 EX:20261013-1]</span>
+                                      <div className="absolute top-full left-6 border-4 border-transparent border-t-slate-900"></div>
+                                    </div>
+                                  </td>
+                                  <td style={{ width: topSegments[2] }} className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1">量測日期:</td>
+                                  <td style={{ width: topSegments[3] }} className="border-r border-slate-900 px-1 text-left">
+                                    <input
+                                      type="text"
+                                      value={block.measureDate}
+                                      onChange={(e) => handleUpdateHeader(block.experimentId, 'measureDate', e.target.value)}
+                                      placeholder="YYYY-MM-DD"
+                                      className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
+                                    />
+                                  </td>
+                                  <td style={{ width: topSegments[4] }} className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1">檢測人員:</td>
+                                  <td style={{ width: topSegments[5] }} className="px-1 text-left">
+                                    <input
+                                      type="text"
+                                      value={block.operator}
+                                      onChange={(e) => handleUpdateHeader(block.experimentId, 'operator', e.target.value)}
+                                      placeholder="檢測人員"
+                                      className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
+                                    />
+                                  </td>
+                                </tr>
+                              </tbody>
+                            </table>
                           </td>
                         </tr>
 
                         {/* 表頭第 2 列 */}
-                        <tr className="border-b border-slate-900 h-8">
-                          <td 
-                            colSpan={segments[0].span} 
-                            className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1 relative group cursor-help"
-                            title="原始材料(未加起始劑)名稱/批次"
-                          >
-                            <div className="flex items-center justify-center gap-1">
-                              <span>材料名稱/批次</span>
-                              <Info className="w-3 h-3 text-slate-400 print:hidden" />
-                            </div>
-                            {/* 浮動提示泡泡 (滿足用戶需求 4) */}
-                            <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                              <span>[原始材料(未加起始劑)名稱/批次]</span>
-                              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-slate-900"></div>
-                            </div>
-                          </td>
-                          <td colSpan={segments[1].span} className="border-r border-slate-900 px-1 text-left relative group">
-                            <input 
-                              type="text"
-                              value={block.formulationName}
-                              onChange={(e) => handleUpdateHeader(block.experimentId, 'formulationName', e.target.value)}
-                              placeholder="材料配方"
-                              title="[原始材料(未加起始劑)名稱/批次]"
-                              className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
-                            />
-                            {/* 浮動提示泡泡 (滿足用戶需求 4) */}
-                            <div className="absolute left-3 bottom-full mb-1.5 hidden group-hover:flex group-focus-within:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                              <span>[原始材料(未加起始劑)名稱/批次]</span>
-                              <div className="absolute top-full left-6 border-4 border-transparent border-t-slate-900"></div>
-                            </div>
-                          </td>
-                          <td 
-                            colSpan={segments[2].span} 
-                            className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1 relative group cursor-help"
-                            title="加起始劑、吸收劑或色粉的時間"
-                          >
-                            <div className="flex items-center justify-center gap-1">
-                              <span>配置時間</span>
-                              <Info className="w-3 h-3 text-slate-400 print:hidden" />
-                            </div>
-                            {/* 浮動提示泡泡 (滿足用戶需求 4) */}
-                            <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                              <span>[加起始劑、吸收劑或色粉的時間]</span>
-                              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-slate-900"></div>
-                            </div>
-                          </td>
-                          <td colSpan={segments[3].span} className="border-r border-slate-900 px-1 text-left relative group">
-                            <input 
-                              type="text"
-                              value={block.prepareTime}
-                              onChange={(e) => handleUpdateHeader(block.experimentId, 'prepareTime', e.target.value)}
-                              placeholder="配製時間"
-                              title="[加起始劑、吸收劑或色粉的時間]"
-                              className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
-                            />
-                            {/* 浮動提示泡泡 (滿足用戶需求 4) */}
-                            <div className="absolute left-3 bottom-full mb-1.5 hidden group-hover:flex group-focus-within:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                              <span>[加起始劑、吸收劑或色粉的時間]</span>
-                              <div className="absolute top-full left-6 border-4 border-transparent border-t-slate-900"></div>
-                            </div>
-                          </td>
-                          <td 
-                            colSpan={segments[4].span} 
-                            className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1 relative group cursor-help"
-                            title="設備編號"
-                          >
-                            <div className="flex items-center justify-center gap-1">
-                              <span>固化設備</span>
-                              <Info className="w-3 h-3 text-slate-400 print:hidden" />
-                            </div>
-                            {/* 浮動提示泡泡 (滿足用戶需求 4) */}
-                            <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                              <span>[設備編號]</span>
-                              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-slate-900"></div>
-                            </div>
-                          </td>
-                          <td colSpan={segments[5].span} className="border-r border-slate-900 px-1 text-left relative group">
-                            <input 
-                              type="text"
-                              value={block.curingEquipment}
-                              onChange={(e) => handleUpdateHeader(block.experimentId, 'curingEquipment', e.target.value)}
-                              placeholder="設備名稱"
-                              title="[設備編號]"
-                              className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
-                            />
-                            {/* 浮動提示泡泡 (滿足用戶需求 4) */}
-                            <div className="absolute left-3 bottom-full mb-1.5 hidden group-hover:flex group-focus-within:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                              <span>[設備編號]</span>
-                              <div className="absolute top-full left-6 border-4 border-transparent border-t-slate-900"></div>
-                            </div>
-                          </td>
-                          <td colSpan={segments[6].span} className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1">固化能量</td>
-                          <td colSpan={segments[7].span} className="px-1 text-left">
-                            <input 
-                              type="text"
-                              value={block.curingEnergy}
-                              onChange={(e) => handleUpdateHeader(block.experimentId, 'curingEnergy', e.target.value)}
-                              placeholder="例如: 3500 mJ"
-                              className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
-                            />
+                        <tr className="border-b border-slate-900">
+                          <td colSpan={totalCols} className="p-0">
+                            <table className="w-full table-fixed border-collapse text-xs">
+                              <tbody>
+                                <tr className="h-8">
+                                  <td
+                                    style={{ width: segments[0] }}
+                                    className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1 relative group cursor-help"
+                                    title="原始材料(未加起始劑)名稱/批次"
+                                  >
+                                    <div className="flex items-center justify-center gap-1">
+                                      <span>材料名稱/批次</span>
+                                      <Info className="w-3 h-3 text-slate-400 print:hidden" />
+                                    </div>
+                                    {/* 浮動提示泡泡 (滿足用戶需求 4) */}
+                                    <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                                      <span>[原始材料(未加起始劑)名稱/批次]</span>
+                                      <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-slate-900"></div>
+                                    </div>
+                                  </td>
+                                  <td style={{ width: segments[1] }} className="border-r border-slate-900 px-1 text-left relative group">
+                                    <input
+                                      type="text"
+                                      value={block.formulationName}
+                                      onChange={(e) => handleUpdateHeader(block.experimentId, 'formulationName', e.target.value)}
+                                      placeholder="材料配方"
+                                      title="[原始材料(未加起始劑)名稱/批次]"
+                                      className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
+                                    />
+                                    {/* 浮動提示泡泡 (滿足用戶需求 4) */}
+                                    <div className="absolute left-3 bottom-full mb-1.5 hidden group-hover:flex group-focus-within:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                                      <span>[原始材料(未加起始劑)名稱/批次]</span>
+                                      <div className="absolute top-full left-6 border-4 border-transparent border-t-slate-900"></div>
+                                    </div>
+                                  </td>
+                                  <td
+                                    style={{ width: segments[2] }}
+                                    className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1 relative group cursor-help"
+                                    title="加起始劑、吸收劑或色粉的時間"
+                                  >
+                                    <div className="flex items-center justify-center gap-1">
+                                      <span>配置時間</span>
+                                      <Info className="w-3 h-3 text-slate-400 print:hidden" />
+                                    </div>
+                                    {/* 浮動提示泡泡 (滿足用戶需求 4) */}
+                                    <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                                      <span>[加起始劑、吸收劑或色粉的時間]</span>
+                                      <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-slate-900"></div>
+                                    </div>
+                                  </td>
+                                  <td style={{ width: segments[3] }} className="border-r border-slate-900 px-1 text-left relative group">
+                                    <input
+                                      type="text"
+                                      value={block.prepareTime}
+                                      onChange={(e) => handleUpdateHeader(block.experimentId, 'prepareTime', e.target.value)}
+                                      placeholder="配製時間"
+                                      title="[加起始劑、吸收劑或色粉的時間]"
+                                      className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
+                                    />
+                                    {/* 浮動提示泡泡 (滿足用戶需求 4) */}
+                                    <div className="absolute left-3 bottom-full mb-1.5 hidden group-hover:flex group-focus-within:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                                      <span>[加起始劑、吸收劑或色粉的時間]</span>
+                                      <div className="absolute top-full left-6 border-4 border-transparent border-t-slate-900"></div>
+                                    </div>
+                                  </td>
+                                  <td
+                                    style={{ width: segments[4] }}
+                                    className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1 relative group cursor-help"
+                                    title="設備編號"
+                                  >
+                                    <div className="flex items-center justify-center gap-1">
+                                      <span>固化設備</span>
+                                      <Info className="w-3 h-3 text-slate-400 print:hidden" />
+                                    </div>
+                                    {/* 浮動提示泡泡 (滿足用戶需求 4) */}
+                                    <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 hidden group-hover:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                                      <span>[設備編號]</span>
+                                      <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-slate-900"></div>
+                                    </div>
+                                  </td>
+                                  <td style={{ width: segments[5] }} className="border-r border-slate-900 px-1 text-left relative group">
+                                    <input
+                                      type="text"
+                                      value={block.curingEquipment}
+                                      onChange={(e) => handleUpdateHeader(block.experimentId, 'curingEquipment', e.target.value)}
+                                      placeholder="設備名稱"
+                                      title="[設備編號]"
+                                      className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
+                                    />
+                                    {/* 浮動提示泡泡 (滿足用戶需求 4) */}
+                                    <div className="absolute left-3 bottom-full mb-1.5 hidden group-hover:flex group-focus-within:flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-[11px] font-medium rounded-lg shadow-xl whitespace-nowrap z-50 pointer-events-none animate-in fade-in duration-150 border border-slate-700">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                                      <span>[設備編號]</span>
+                                      <div className="absolute top-full left-6 border-4 border-transparent border-t-slate-900"></div>
+                                    </div>
+                                  </td>
+                                  <td style={{ width: segments[6] }} className="font-bold border-r border-slate-900 bg-slate-50 text-slate-800 px-1">固化能量</td>
+                                  <td style={{ width: segments[7] }} className="px-1 text-left">
+                                    <input
+                                      type="text"
+                                      value={block.curingEnergy}
+                                      onChange={(e) => handleUpdateHeader(block.experimentId, 'curingEnergy', e.target.value)}
+                                      placeholder="例如: 3500 mJ"
+                                      className="w-full min-w-0 bg-transparent outline-none focus:bg-amber-50 rounded px-1 text-slate-900 text-xs"
+                                    />
+                                  </td>
+                                </tr>
+                              </tbody>
+                            </table>
                           </td>
                         </tr>
 
                         {/* 大分類表頭 (Row 3) */}
                         <tr className="border-b border-slate-900 h-6">
-                          <th colSpan={sampleSeg.span} className="border-r border-slate-900 bg-white"></th>
+                          <th colSpan={sampleSeg.span + sampleSeg.countSeg.span} className="border-r border-slate-900 bg-white"></th>
                           {charGroupSpan > 0 && (
                             <th colSpan={charGroupSpan} className="border-r border-slate-900 font-bold bg-white text-slate-900 text-[11px]">
                               鏡 片 特 性
@@ -1914,7 +2610,8 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
                         {/* 欄位細稱 (Row 4: 僅顯示已勾選之項目) */}
                         <tr className="border-b border-slate-900 h-9 bg-white font-medium text-slate-900 text-[11px]">
-                          <th colSpan={sampleSeg.span} className="border-r border-slate-900 px-1 font-bold">樣品</th>
+                          {moldLabels.map((label,i) => <th key={label} colSpan={sampleSeg.moldSegs[i].span} className="border-r border-slate-900 px-1 font-bold">{label}</th>)}
+                          <th colSpan={sampleSeg.countSeg.span} className="border-r border-slate-900 font-bold" title="優先使用逐片紀錄，無紀錄時按最多原始量測筆數估算。總計僅加總已知數量。">樣本數</th>
                           {visibleCharCols.map((c, cIdx) => (
                             <th key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-1 leading-tight">
                               {c.label}<br/><span className="text-[9px] text-slate-500 font-normal">{c.unit}</span>
@@ -1927,7 +2624,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                               colSpan={defectSegs[dIdx].span}
                               className="border-r border-slate-900 px-0.5 group/th relative font-medium"
                             >
-                              <span className="truncate block px-1" title={defName}>{defName}</span>
+                              <span className="block break-words px-1 py-1 leading-tight" title={defName}>{defName}</span>
                               {block.defectColumns.length > 1 && (
                                 <button
                                   type="button"
@@ -1961,14 +2658,21 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                                 isZebra ? "bg-slate-100" : "bg-white"
                               )}
                             >
-                              <td colSpan={sampleSeg.span} className="border-r border-slate-900 px-1 font-bold relative">
+                              {moldValues(block.experimentId, row.id).map((value, i) => (
+                              <td key={moldKeys[i]} colSpan={sampleSeg.moldSegs[i].span} className="border-r border-slate-900 px-1 font-bold relative">
                                 <input
                                   type="text"
-                                  value={row.sampleCode}
-                                  onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, 'sampleCode', e.target.value)}
+                                  aria-label={moldLabels[i]}
+                                  title={value}
+                                  value={value}
+                                  onChange={e => {
+                                    const next = e.target.value;
+                                    const id = block.experimentId + '__' + row.id;
+                                    setComboOverrides(prev => ({ ...prev, [id]: { ...prev[id], [moldKeys[i]]: next } }));
+                                  }}
                                   className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] font-bold text-slate-900"
                                 />
-                                {block.rows.length > 1 && (
+                                {i === 0 && block.rows.length > 1 && (
                                   <button
                                     type="button"
                                     onClick={() => handleDeleteRow(block.experimentId, row.id)}
@@ -1979,12 +2683,14 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                                   </button>
                                 )}
                               </td>
+                              ))}
+                              <td colSpan={sampleSeg.countSeg.span} className="border-r border-slate-900 font-mono text-[11px]">{row.sampleCount ?? "—"}</td>
 
                               {visibleCharCols.map((c, cIdx) => (
-                                <td key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-0.5 font-mono">
+                                <td style={{ backgroundColor: meanColor(block, row, c.key) }} key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-0.5 font-mono">
                                   <input
                                     type="text"
-                                    value={row[c.key]}
+                                    value={displayMean(row[c.key])}
                                     onChange={(e) => handleUpdateRowCell(block.experimentId, row.id, c.key, e.target.value)}
                                     className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] text-slate-900"
                                   />
@@ -1993,14 +2699,8 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
 
                               {/* 缺陷數據 */}
                               {visibleDefectCols.map((defName, dIdx) => (
-                                <td key={defName} colSpan={defectSegs[dIdx].span} className="border-r border-slate-900 px-0.5 font-mono">
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    value={row.defects?.[defName] ?? 0}
-                                    onChange={(e) => handleUpdateDefectCount(block.experimentId, row.id, defName, parseInt(e.target.value) || 0)}
-                                    className="w-full min-w-0 text-center bg-transparent outline-none focus:bg-amber-100 rounded text-[11px] font-bold text-slate-800"
-                                  />
+                                <td key={defName} colSpan={defectSegs[dIdx].span} className="border-r border-slate-900 px-0.5 font-mono text-center text-[11px] font-bold text-slate-800">
+                                  {row.defects?.[defName] ?? 0}
                                 </td>
                               ))}
 
@@ -2048,6 +2748,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
                               <td colSpan={sampleSeg.span} className="border-r border-slate-900 px-1 text-center font-bold text-[11px] text-amber-900">
                                 {sum.sampleCode}
                               </td>
+                              <td colSpan={sampleSeg.countSeg.span} className="border-r border-slate-900 font-mono text-[11px]">{sum.sampleCount}</td>
                               {visibleCharCols.map((c, cIdx) => (
                                 <td key={c.key} colSpan={charSegs[cIdx].span} className="border-r border-slate-900 px-1 font-mono text-[11px]">
                                   {sum[c.key]}
@@ -2084,7 +2785,7 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
         <div className="px-5 py-3 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 print:hidden shrink-0">
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-            <span>點選儲存格可直接編輯；平均值預設精確至小數點後2位；下拉選單含基礎資料設定與樣品缺陷主檔。</span>
+            <span>鏡片缺陷數量由樣品資料自動帶入，無法在此編輯。平均值顯示至小數點後 2 位。</span>
           </div>
 
           <div className="flex items-center gap-2.5">
@@ -2094,6 +2795,15 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
               className="px-4 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold transition-all cursor-pointer"
             >
               關閉
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsImageExportModalOpen(true)}
+              disabled={isExportingImages}
+              className="flex items-center gap-1.5 px-4 py-1.5 bg-gradient-to-r from-indigo-600 to-brand-600 hover:brightness-105 text-white rounded-xl font-bold shadow-md shadow-indigo-100 transition-all cursor-pointer disabled:opacity-50"
+            >
+              {isExportingImages ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImageIcon className="w-4 h-4" />}
+              生成表格圖片 (A~D)
             </button>
             <button
               type="button"
@@ -2114,6 +2824,159 @@ export const DataSummaryExportModal: React.FC<DataSummaryExportModalProps> = ({
             </button>
           </div>
         </div>
+
+        {/* 多選生成表格圖片 (原本數據彙整表格圖 + 圖片 A ~ D) 對話框 */}
+        {isImageExportModalOpen && (
+          <div className="fixed inset-0 z-[125] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+            <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-xl overflow-hidden animate-in zoom-in-95 duration-200">
+              <div className="p-5 border-b border-slate-100 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold">
+                    <ImageIcon className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">選擇要輸出的表格圖片 (PNG)</h3>
+                    <p className="text-xs text-slate-500">
+                      16:9 會重新排版，長表格將分頁輸出多張 PNG，每頁保留表頭。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsImageExportModalOpen(false)}
+                  className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-2.5 max-h-[65vh] overflow-y-auto">
+                <div className="flex items-center justify-between text-xs pb-1.5 border-b border-slate-100">
+                  <span className="text-slate-500 font-medium">可自由多選要一鍵生成的圖片種類：</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedImageTypes({
+                          originalSummary: true,
+                          imageA: true,
+                          imageB: true,
+                          imageC: true,
+                          imageD: true,
+                        })
+                      }
+                      className="text-brand-600 font-bold hover:underline cursor-pointer"
+                    >
+                      全選
+                    </button>
+                    <span className="text-slate-300">|</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedImageTypes({
+                          originalSummary: false,
+                          imageA: false,
+                          imageB: false,
+                          imageC: false,
+                          imageD: false,
+                        })
+                      }
+                      className="text-slate-400 hover:text-slate-600 hover:underline cursor-pointer"
+                    >
+                      全取消
+                    </button>
+                  </div>
+                </div>
+
+                {[
+                  {
+                    key: 'originalSummary' as const,
+                    title: '原本數據彙整表格圖',
+                    desc: '包含表頭製程條件、已勾選鏡片特性平均值、缺陷與分級統計。',
+                  },
+                  {
+                    key: 'imageA' as const,
+                    title: '圖片 A：各項原始量測數據表 (共 4 張 PNG)',
+                    desc: '分別生成 DIA、BC、CT、PWR 四張逐片量測表，每組末列顯示平均值與判定底色。',
+                  },
+                  {
+                    key: 'imageB' as const,
+                    title: '圖片 B：全部原始數據彙整表 (高解析度長圖)',
+                    desc: '每片一列，並排顯示 DIA、BC、CT、PWR，每組末列顯示平均值與判定底色。',
+                  },
+                  {
+                    key: 'imageC' as const,
+                    title: '圖片 C：全部搭配組合平均值彙整表',
+                    desc: '欄位：上蓋批次｜上蓋穴號｜下蓋批次｜下蓋度數｜DIA｜BC｜CT｜PWR｜最終判定（各項目與最終判定獨立紅綠網底）。',
+                  },
+                  {
+                    key: 'imageD' as const,
+                    title: '圖片 D：四項規格皆合格的搭配組合表',
+                    desc: '僅篩選 DIA、BC、CT、PWR 四項平均值皆合格之可用模具組合，依上蓋批次、穴號及下蓋度數排序。',
+                  },
+                ].map((opt) => {
+                  const checked = selectedImageTypes[opt.key];
+                  return (
+                    <div key={opt.key}>
+                    <label
+
+                      className={cn(
+                        "flex items-start gap-3 p-3 rounded-xl border-2 transition-all cursor-pointer select-none",
+                        checked
+                          ? "border-indigo-500 bg-indigo-50/40"
+                          : "border-slate-200 hover:border-slate-300 bg-white"
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedImageTypes((prev) => ({
+                            ...prev,
+                            [opt.key]: !prev[opt.key],
+                          }))
+                        }
+                        className="mt-0.5 w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="text-xs font-bold text-slate-900">{opt.title}</div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+                          {opt.desc}
+                        </p>
+                      </div>
+                    </label>
+                    {checked && <div className="flex flex-wrap gap-2 px-3 pt-2">
+                      {opt.key === 'imageA'
+                        ? CORE_METRICS.map(m => <span key={m.key}>{layoutPicker([m.key], m.label)}</span>)
+                        : layoutPicker([opt.key], 'PNG 排版')}
+                    </div>}
+                    </div>
+                  );
+                })}
+                {selectedImageTypes.imageB && imageBControls}
+              </div>
+
+              <div className="p-4 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setIsImageExportModalOpen(false)}
+                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-200 rounded-xl transition-colors cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={handleBatchExportSelectedImages}
+                  disabled={isExportingImages}
+                  className="px-5 py-2 text-xs font-bold text-white bg-gradient-to-r from-indigo-600 to-brand-600 hover:brightness-105 rounded-xl shadow-md shadow-indigo-100 transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <CheckSquare className="w-4 h-4" />
+                  生成並下載所選圖片
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* 匯出 Excel 排版模式選擇對話框 (滿足用戶需求 2: 獨立工作表與連續排版在匯出時再彈出選擇) */}
         {isExportModeModalOpen && (
