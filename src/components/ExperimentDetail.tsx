@@ -52,6 +52,8 @@ import {
   savePersistentProfiles,
   deletePersistentProfile,
   getPersistentSamples,
+  getPendingSamples,
+  getLegacySamples,
   savePersistentSamples,
   deletePersistentSample,
   getPersistentFormulationProfiles,
@@ -159,6 +161,8 @@ export const ExperimentDetail = () => {
   const [isLoading, setIsLoading] = useState(true);
   const [projects, setProjects] = useState<Project[]>([]);
   const [experiment, setExperiment] = useState<Experiment | null>(null);
+  const [pendingSamples, setPendingSamples] = useState<Sample[]>([]);
+  const [legacySamples, setLegacySamples] = useState<Sample[]>([]);
   const [samples, setSamples] = useState<Sample[]>([]);
   const [formulation, setFormulation] = useState<FormulationItem[]>([]);
   const [processConditions, setProcessConditions] = useState<ProcessCondition[]>([]);
@@ -184,6 +188,7 @@ export const ExperimentDetail = () => {
   };
 
   useEffect(() => {
+    let cancelled = false;
     const fetchData = async () => {
       if (!id) return;
       setIsLoading(true);
@@ -201,6 +206,7 @@ export const ExperimentDetail = () => {
           getPersistentDefectMasters()
         ]);
 
+        if (cancelled) return;
         if (exp) {
           if (!canAccessExperiment(exp.projectId, exp.date)) {
             toast.error('您無權限查看此日期的實驗紀錄');
@@ -220,6 +226,12 @@ export const ExperimentDetail = () => {
         }
 
         setSamples(samps);
+        setPendingSamples(getPendingSamples(id));
+        setLegacySamples(getLegacySamples(id).filter(old => !samps.some(s =>
+          s.id === old.id && s.sampleCode === old.sampleCode && s.batchNumber === old.batchNumber &&
+          JSON.stringify(s.results?.map(r => r.rawValues)) === JSON.stringify(old.results?.map(r => r.rawValues)) &&
+          JSON.stringify(s.lensRows?.map(r => [r.dia,r.bc,r.ct,r.fc])) === JSON.stringify(old.lensRows?.map(r => [r.dia,r.bc,r.ct,r.fc]))
+        )));
         setProjects(projs);
         setTestItems(items);
         setProfiles(profs);
@@ -246,10 +258,11 @@ export const ExperimentDetail = () => {
         console.error('Error fetching data:', error);
         toast.error('讀取數據失敗');
       } finally {
-        setIsLoading(false);
+        if (!cancelled) setIsLoading(false);
       }
     };
     fetchData();
+    return () => { cancelled = true; };
   }, [id, navigate, canAccessExperiment]);
   const [isDataModalOpen, setIsDataModalOpen] = useState(false);
   const [isExpModalOpen, setIsExpModalOpen] = useState(false);
@@ -293,7 +306,7 @@ export const ExperimentDetail = () => {
           return s;
         });
         setSamples(updatedSamples);
-        await savePersistentSamples(id || 'e1', updatedSamples);
+        await persistEdits(updatedSamples);
         toast.success(`已從樣品移除測試項目: ${item?.name || ''}`);
       }
     });
@@ -360,12 +373,21 @@ export const ExperimentDetail = () => {
       };
     });
     setSamples(updatedSamples);
-    await savePersistentSamples(id || 'e1', updatedSamples);
+    await persistEdits(updatedSamples);
     setSampleForTestItemSelect(null);
     toast.success('樣品測試項目已更新');
   };
 
   const [expandedLensRowsMap, setExpandedLensRowsMap] = useState<Record<string, boolean>>({});
+
+  const persistEdits = async (next: Sample[], previous = samples) => {
+    if (!id) throw new Error('缺少實驗編號');
+    try {
+      await savePersistentSamples(id, next, previous);
+    } finally {
+      setPendingSamples(getPendingSamples(id));
+    }
+  };
 
   const handleBatchSaveSamples = async (sampleOrSamples: Sample | Sample[], newTestItems?: TestItem[]) => {
     const expId = id || 'e1';
@@ -380,10 +402,10 @@ export const ExperimentDetail = () => {
     }
 
     const incoming = Array.isArray(sampleOrSamples) ? sampleOrSamples : [sampleOrSamples];
-    let updated = [...samples];
+    const updated = [...samples];
 
     for (const item of incoming) {
-      const idx = updated.findIndex(s => s.id === item.id || (s.sampleCode === item.sampleCode && s.batchNumber === item.batchNumber));
+      const idx = updated.findIndex(s => s.id === item.id);
       if (idx !== -1) {
         updated[idx] = item;
       } else {
@@ -401,16 +423,13 @@ export const ExperimentDetail = () => {
       setExperiment(updatedExpToSave);
     }
 
+    await persistEdits(updated);
     if (!Array.isArray(sampleOrSamples)) {
-      toast.success(`成功建立樣品卡片「${sampleOrSamples.sampleCode}」！(同一批次數據已統整於此卡片)`);
+      toast.success(`樣品卡片「${sampleOrSamples.sampleCode}」已儲存至雲端`);
     } else {
       toast.success(`成功建立 ${incoming.length} 筆樣品數據！`);
     }
 
-    // Write localStorage immediately & sync Cloud Firestore asynchronously so UI closes at once
-    void savePersistentSamples(expId, updated).catch(err =>
-      console.warn('Background sample save warning:', err)
-    );
     if (updatedExpToSave) {
       void savePersistentExperiment(updatedExpToSave).catch(err =>
         console.warn('Background experiment operator sync warning:', err)
@@ -753,7 +772,7 @@ export const ExperimentDetail = () => {
           };
           const updatedSamples = [...samples, newSample];
           setSamples(updatedSamples);
-          await savePersistentSamples(id || 'e1', updatedSamples);
+          await persistEdits(updatedSamples);
           toast.success('已新增樣品，請選取測試項目');
           setSampleForTestItemSelect(newId); // 直接彈出選擇測試項目視窗
         }
@@ -794,7 +813,7 @@ export const ExperimentDetail = () => {
               measureDate: measureDate || ''
             } : s);
             setSamples(updatedSamples);
-            await savePersistentSamples(id || 'e1', updatedSamples);
+            await persistEdits(updatedSamples);
             toast.success('樣品資訊已更新');
           }
         }
@@ -813,6 +832,7 @@ export const ExperimentDetail = () => {
         setSamples(updatedSamples);
         if (id) {
           await deletePersistentSample(id, sampleId);
+          setPendingSamples(getPendingSamples(id));
         }
         toast.success('樣品已刪除');
       }
@@ -835,13 +855,13 @@ export const ExperimentDetail = () => {
       return s;
     });
     setSamples(updatedSamples);
-    await savePersistentSamples(id || 'e1', updatedSamples);
+    await persistEdits(updatedSamples);
   };
 
   const handleUpdateSampleGradeCount = async (sampleId: string, grade: 'gradeA' | 'gradeB' | 'gradeC', count: number) => {
     const updatedSamples = samples.map(s => s.id === sampleId ? { ...s, [grade]: count } : s);
     setSamples(updatedSamples);
-    await savePersistentSamples(id || 'e1', updatedSamples);
+    await persistEdits(updatedSamples);
   };
 
   const handleAddDefectType = () => {
@@ -928,7 +948,7 @@ export const ExperimentDetail = () => {
         }));
         setSamples(updatedSamples);
         try {
-          await savePersistentSamples(id || 'e1', updatedSamples);
+          await persistEdits(updatedSamples);
         } catch (sampErr) {
           console.warn('Sample background save warning:', sampErr);
         }
@@ -957,7 +977,7 @@ export const ExperimentDetail = () => {
       }]
     }));
     setSamples(updatedSamples);
-    await savePersistentSamples(id || 'e1', updatedSamples);
+    await persistEdits(updatedSamples);
     toast.success(`已加入測試項目: ${item.name}`);
   };
 
@@ -983,7 +1003,7 @@ export const ExperimentDetail = () => {
       return s;
     });
     setSamples(updatedSamples);
-    await savePersistentSamples(id || 'e1', updatedSamples);
+    await persistEdits(updatedSamples);
     toast.success(`已為樣品加入測試項目: ${item.name}`);
   };
 
@@ -1010,7 +1030,7 @@ export const ExperimentDetail = () => {
           results: (s.results || []).filter((r: any) => r.testItemId !== itemId)
         }));
         setSamples(updatedSamples);
-        await savePersistentSamples(id || 'e1', updatedSamples);
+        await persistEdits(updatedSamples);
         toast.success(`已刪除測試項目: ${item?.name}`);
       }
     });
@@ -1067,7 +1087,7 @@ export const ExperimentDetail = () => {
       return s;
     });
     setSamples(updatedSamples);
-    await savePersistentSamples(id || 'e1', updatedSamples);
+    await persistEdits(updatedSamples);
     setIsDataModalOpen(false);
   };
 
@@ -1105,7 +1125,7 @@ export const ExperimentDetail = () => {
     });
 
     setSamples(updatedSamples);
-    await savePersistentSamples(id || 'e1', updatedSamples);
+    await persistEdits(updatedSamples);
     toast.success('已儲存樣品自定義規格');
   };
 
@@ -1215,7 +1235,7 @@ export const ExperimentDetail = () => {
       })
     }));
     setSamples(updatedSamples);
-    await savePersistentSamples(id || 'e1', updatedSamples);
+    await persistEdits(updatedSamples);
 
     toast.success('專案規格已更新');
   };
@@ -2004,6 +2024,36 @@ export const ExperimentDetail = () => {
             </div>
           </div>
 
+          {pendingSamples.length > 0 && (
+            <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm">
+              本機尚未確認雲端儲存：{pendingSamples.map(s => s.sampleCode).join('、')}。重新同步會以本機版本更新這些卡片。
+              <button type="button" className="ml-3 font-bold underline" onClick={async () => {
+                if (!id) return;
+                try {
+                  await persistEdits(getPendingSamples(id), []);
+                  toast.success('樣品已同步至雲端');
+                } catch { /* 儲存層已顯示錯誤 */ }
+              }}>重新同步</button>
+            </div>
+          )}
+          {legacySamples.length > 0 && (
+            <details className="mb-4 rounded-lg border border-slate-200 p-3 text-sm">
+              <summary className="cursor-pointer">舊版本機備份有 {legacySamples.length} 張不同的卡片，點此核對</summary>
+              <p className="my-2 text-xs">可能包含曾移除或修改的資料，僅供核對，不會自動寫入雲端。</p>
+              {legacySamples.map(s => (
+                <div key={s.id} className="flex gap-3 py-1">
+                  {s.sampleCode} · {s.batchNumber} · {s.measureDate}
+                  <button type="button" className="underline" onClick={() => {
+                    const link = document.createElement('a');
+                    link.href = URL.createObjectURL(new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' }));
+                    link.download = s.sampleCode + '_本機備份.json';
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+                  }}>下載備份</button>
+                </div>
+              ))}
+            </details>
+          )}
           {samples.length === 0 ? (
             <div className="p-10 text-center bg-white border border-dashed border-slate-200 rounded-2xl">
               <div className="w-12 h-12 bg-brand-50 text-brand-600 rounded-2xl flex items-center justify-center mx-auto mb-3">

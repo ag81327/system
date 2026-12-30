@@ -2,7 +2,8 @@ import {
   collection, 
   doc, 
   getDoc, 
-  getDocs, 
+  getDocs,
+  getDocsFromServer,
   setDoc, 
   updateDoc, 
   deleteDoc, 
@@ -113,9 +114,15 @@ export const firebaseService = {
   deleteExperiment: (id: string) => removeDocument('experiments', id),
 
   // Samples
-  getSamples: (experimentId: string) => getCollection<Sample>(`experiments/${experimentId}/samples`),
-  saveSample: (experimentId: string, sample: Sample) => saveDocument(`experiments/${experimentId}/samples`, sample),
-  deleteSample: (experimentId: string, id: string) => removeDocument(`experiments/${experimentId}/samples`, id),
+  getSamples: async (experimentId: string) => {
+    const snapshot = await getDocsFromServer(collection(db, 'experiments', experimentId, 'samples'));
+    return snapshot.docs.map(row => ({ ...row.data(), id: row.id } as Sample));
+  },
+  // Only a server acknowledgement counts as a successful sample write.
+  saveSample: (experimentId: string, sample: Sample) =>
+    setDoc(doc(db, 'experiments', experimentId, 'samples', sample.id), deepClean(sample), { merge: true }),
+  deleteSample: (experimentId: string, id: string) =>
+    deleteDoc(doc(db, 'experiments', experimentId, 'samples', id)),
 
   // Users & Permissions
   getUsers: () => getCollection<User>('users'),

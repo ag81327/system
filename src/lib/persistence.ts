@@ -1,3 +1,5 @@
+import { auth } from '../firebase';
+import { toast } from 'sonner';
 import { TestItem, ProcessProfile, Project, User, UserPermission, FormulationProfile, Experiment, Sample, Attachment, Todo, Announcement, CalendarEvent, MaterialMaster, ProcessParameterMaster, DefectMaster, Recipe, RecipeVersion, DOESession, Comment, AuditLog, ResearchReport } from '../types';
 import { firebaseService } from './firebaseService';
 
@@ -52,7 +54,7 @@ export const deletePersistentExperiment = async (id: string) => {
 };
 
 export const savePersistentSample = async (experimentId: string, sample: Sample) => {
-  await firebaseService.saveSample(experimentId, sample);
+  await savePersistentSamples(experimentId, [sample]);
 };
 
 export const getPersistentExperiments = async (): Promise<Experiment[]> => {
@@ -91,43 +93,98 @@ export const savePersistentExperiments = async (experiments: Experiment[]) => {
   }
 };
 
-export const getPersistentSamples = async (experimentId: string): Promise<Sample[]> => {
+// The old cache may contain the only copy of a sample. Keep it read-only.
+const sampleStoreKey = (id: string) => 'rd_samples_v2:' + auth.currentUser?.uid + ':' + id;
+const revisions = new Map<string, number>();
+const changed = (key: string) => revisions.set(key, (revisions.get(key) ?? 0) + 1);
+
+function mergeSamples(base: Sample[], edits: Sample[]) {
+  const byId = new Map(base.map(s => [s.id, s]));
+  for (const sample of edits) byId.set(sample.id, sample);
+  return [...byId.values()];
+}
+
+function cacheSamples(key: string, samples: Sample[]) {
   try {
-    const cloud = await firebaseService.getSamples(experimentId);
-    if (cloud && cloud.length > 0) {
-      localStorage.setItem(`rd_samples_${experimentId}`, JSON.stringify(cloud));
-      return cloud;
-    }
-  } catch (e) {
-    console.warn('Could not fetch samples from Cloud, checking local backup:', e);
+    localStorage.setItem(key, JSON.stringify(samples));
+  } catch (error) {
+    console.warn('無法更新樣品快取', error);
   }
-  return getLocalArray<Sample>(`rd_samples_${experimentId}`);
+}
+
+export function getPendingSamples(id: string) {
+  return getLocalArray<Sample>(sampleStoreKey(id) + ':pending');
+}
+
+export function getLegacySamples(id: string) {
+  return getLocalArray<Sample>('rd_samples_' + id).filter(s => s.experimentId === id);
+}
+
+export const getPersistentSamples = async (experimentId: string): Promise<Sample[]> => {
+  const key = sampleStoreKey(experimentId);
+  const revision = revisions.get(key);
+  let cloud: Sample[] | undefined;
+  try {
+    cloud = await firebaseService.getSamples(experimentId);
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code === 'permission-denied' || code === 'unauthenticated') throw error;
+    console.warn('無法取得雲端樣品，使用本機副本', error);
+  }
+  if (key !== sampleStoreKey(experimentId)) return [];
+  const pending = getPendingSamples(experimentId);
+  const cached = getLocalArray<Sample>(key);
+  // A read started before a write must not undo the write after its acknowledgement.
+  const base = revision !== revisions.get(key) ? cached : cloud ?? cached;
+  const result = mergeSamples(base, pending);
+  if (cloud && revision === revisions.get(key)) cacheSamples(key, result);
+  return result;
 };
 
-export const savePersistentSamples = async (experimentId: string, samples: Sample[]) => {
-  // Sync to local storage immediately so report exports can always read them offline
+export const savePersistentSamples = async (experimentId: string, samples: Sample[], previous: Sample[] = []) => {
+  const key = sampleStoreKey(experimentId);
+  const pendingKey = key + ':pending';
+  const before = new Map(previous.map(s => [s.id, s]));
+  const edits = samples.filter(s => before.get(s.id) !== s);
+  if (!edits.length) return;
+  changed(key);
+  const pending = mergeSamples(getPendingSamples(experimentId), edits);
   try {
-    localStorage.setItem(`rd_samples_${experimentId}`, JSON.stringify(samples));
-  } catch (e) {
-    console.warn('Failed to cache samples in localStorage:', e);
+    localStorage.setItem(pendingKey, JSON.stringify(pending));
+  } catch {
+    toast.warning('本機無法備份，請勿關閉或重新整理，直到雲端儲存完成。');
   }
+  cacheSamples(key, mergeSamples(getLocalArray<Sample>(key), pending));
 
-  // Persist each sample into Firebase Cloud Firestore in parallel
+  const writes = edits.map(async sample => {
+    const snapshot = JSON.stringify(sample);
+    await firebaseService.saveSample(experimentId, sample);
+    changed(key);
+    // A later edit to the same card may already be waiting for its own ACK.
+    const current = getLocalArray<Sample>(pendingKey);
+    const remaining = current.filter(s => s.id !== sample.id || JSON.stringify(s) !== snapshot);
+    if (remaining.length !== current.length) {
+      if (remaining.length) cacheSamples(pendingKey, remaining);
+      else localStorage.removeItem(pendingKey);
+    }
+  });
+  const notice = setTimeout(() => toast.warning('樣品仍在等待雲端確認，請保持頁面開啟。'), 5000);
   try {
-    await Promise.all(samples.map(sample => firebaseService.saveSample(experimentId, sample)));
-  } catch (err) {
-    console.warn('Could not save all samples to Cloud Firestore:', err);
+    await Promise.all(writes);
+  } catch (error) {
+    toast.error('樣品未成功寫入雲端，請保留頁面並檢查連線或權限。');
+    throw error;
+  } finally {
+    clearTimeout(notice);
   }
 };
 
 export const deletePersistentSample = async (experimentId: string, id: string) => {
-  const current = getLocalArray<Sample>(`rd_samples_${experimentId}`);
-  const updated = current.filter(s => s.id !== id);
-  localStorage.setItem(`rd_samples_${experimentId}`, JSON.stringify(updated));
-  try {
-    await firebaseService.deleteSample(experimentId, id);
-  } catch (e) {
-    console.warn('Could not delete sample from Cloud Firestore:', e);
+  const key = sampleStoreKey(experimentId);
+  await firebaseService.deleteSample(experimentId, id);
+  changed(key);
+  for (const storageKey of [key, key + ':pending']) {
+    cacheSamples(storageKey, getLocalArray<Sample>(storageKey).filter(s => s.id !== id));
   }
 };
 
