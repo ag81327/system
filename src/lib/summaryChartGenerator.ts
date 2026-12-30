@@ -946,55 +946,43 @@ export const downloadHtmlAsPng = async (
 
       await new Promise((r) => setTimeout(r, 80));
 
-      // Apply baseline Y-offset calibration in Chromium so table text is dead-center vertically
-      const win = iframe.contentWindow;
-      const targetCtxClasses: (typeof CanvasRenderingContext2D)[] = [CanvasRenderingContext2D];
-      if (
-        win &&
-        (win as any).CanvasRenderingContext2D &&
-        (win as any).CanvasRenderingContext2D !== CanvasRenderingContext2D
-      ) {
-        targetCtxClasses.push((win as any).CanvasRenderingContext2D);
-      }
+      // Keep text adjustments local to this export, never patch the browser's canvas prototype.
+      const surface = document.createElement('canvas');
+      surface.width = Math.floor(targetEl.scrollWidth * scale);
+      surface.height = Math.floor(targetEl.scrollHeight * scale);
+      const context = surface.getContext('2d');
+      if (!context) throw new Error('無法建立圖片畫布');
+      const fill = context.fillText.bind(context);
+      const range = doc.createRange();
+      context.fillText = (text, x, y, maxWidth) => {
+        let baseline = y - 2.4;
+        if (wide && context.textBaseline === 'alphabetic') {
+          const metrics = context.measureText('0');
+          const cell = doc.elementFromPoint(x + 1, y - metrics.fontBoundingBoxAscent)?.closest('td,th');
+          if (cell && !cell.childElementCount) {
+            range.selectNodeContents(cell);
+            // Wrapped cells need their original line spacing.
+            if (range.getClientRects().length === 1) {
+              const bounds = cell.getBoundingClientRect();
+              const ink = context.measureText(cell.textContent?.trim() || text);
+              baseline = (bounds.top + bounds.bottom + ink.actualBoundingBoxAscent - ink.actualBoundingBoxDescent) / 2;
+            }
+          }
+        }
+        fill(text, x, baseline, maxWidth);
+      };
 
-      const origFillTexts = targetCtxClasses.map((c) => c.prototype.fillText);
-      const origStrokeTexts = targetCtxClasses.map((c) => c.prototype.strokeText);
-
-      targetCtxClasses.forEach((c, idx) => {
-        const origFill = origFillTexts[idx];
-        const origStroke = origStrokeTexts[idx];
-        c.prototype.fillText = function (text: string, x: number, y: number, maxWidth?: number) {
-          const adjustedY = y - 2.4;
-          return typeof maxWidth === 'number'
-            ? origFill.call(this, text, x, adjustedY, maxWidth)
-            : origFill.call(this, text, x, adjustedY);
-        };
-        c.prototype.strokeText = function (text: string, x: number, y: number, maxWidth?: number) {
-          const adjustedY = y - 2.4;
-          return typeof maxWidth === 'number'
-            ? origStroke.call(this, text, x, adjustedY, maxWidth)
-            : origStroke.call(this, text, x, adjustedY);
-        };
+      const canvas = await html2canvas(targetEl, {
+        canvas: surface,
+        scale,
+        useCORS: true,
+        logging: false,
+        backgroundColor: '#FFFFFF',
+        width: targetEl.scrollWidth,
+        height: targetEl.scrollHeight,
+        windowWidth: fullW,
+        windowHeight: fullH,
       });
-
-      let canvas: HTMLCanvasElement;
-      try {
-        canvas = await html2canvas(targetEl, {
-          scale,
-          useCORS: true,
-          logging: false,
-          backgroundColor: '#FFFFFF',
-          width: targetEl.scrollWidth,
-          height: targetEl.scrollHeight,
-          windowWidth: fullW,
-          windowHeight: fullH,
-        });
-      } finally {
-        targetCtxClasses.forEach((c, idx) => {
-          c.prototype.fillText = origFillTexts[idx];
-          c.prototype.strokeText = origStrokeTexts[idx];
-        });
-      }
 
       const blob = await new Promise<Blob | null>((resolve) =>
         (wide ? landscapeCanvas(canvas) : canvas).toBlob((b) => resolve(b), 'image/png')
