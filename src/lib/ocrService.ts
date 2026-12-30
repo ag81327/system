@@ -1,4 +1,7 @@
+import { inferLayout, type Field, type Token } from './ocrLayout';
 export interface OCRWordResult {
+  field?: Field;
+  row?: number;
   id: string;
   text: string;
   confidence: number;
@@ -27,7 +30,12 @@ export function preprocessImage(
   const ctx = canvas.getContext('2d');
   if (!ctx) return canvas;
 
-  ctx.drawImage(img, 0, 0);
+  const scale = Math.min(2.5, 4000 / Math.max(canvas.width, canvas.height), Math.sqrt(10000000 / (canvas.width * canvas.height)));
+  canvas.width = Math.max(1, Math.round(canvas.width * scale));
+  canvas.height = Math.max(1, Math.round(canvas.height * scale));
+  ctx.fillStyle = 'white';
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
   if (!options.enhanceHandwriting) {
     return canvas;
@@ -36,7 +44,7 @@ export function preprocessImage(
   const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const data = imageData.data;
   const contrast = options.contrast ?? 1.3; // 1.0 = normal, > 1.0 = higher contrast
-  const factor = (259 * (contrast * 255 + 255)) / (255 * (259 - contrast * 255));
+  const factor = contrast;
 
   for (let i = 0; i < data.length; i += 4) {
     const r = data[i];
@@ -103,7 +111,8 @@ export function extractSnippet(
 export async function runClientSideOCR(
   imageSource: string | HTMLCanvasElement | HTMLImageElement,
   options: {
-    enhanceHandwriting?: boolean;
+    original?: {width:number;height:number};
+    chinese?: boolean;
     onProgress?: (progress: number, status: string) => void;
   } = {}
 ): Promise<{ words: OCRWordResult[]; rawText: string }> {
@@ -112,7 +121,7 @@ export async function runClientSideOCR(
   
   options.onProgress?.(0.1, '正在初始化 OCR 引擎...');
 
-  const worker = await Tesseract.createWorker('eng', 1, {
+  const worker = await Tesseract.createWorker(options.chinese ? 'eng+chi_tra' : 'eng', 1, {
     logger: m => {
       if (m.status === 'recognizing text') {
         options.onProgress?.(0.2 + (m.progress || 0) * 0.75, '正在分析表格與數字...');
@@ -123,6 +132,13 @@ export async function runClientSideOCR(
   });
 
   try {
+    const sx = options.original && imageSource instanceof HTMLCanvasElement ? options.original.width/imageSource.width : 1;
+    const sy = options.original && imageSource instanceof HTMLCanvasElement ? options.original.height/imageSource.height : 1;
+    const box = (c:string[])=>({x0:+c[6]*sx,y0:+c[7]*sy,x1:(+c[6]+ +c[8])*sx,y1:(+c[7]+ +c[9])*sy});
+    await worker.setParameters({tessedit_pageseg_mode:Tesseract.PSM.SPARSE_TEXT});
+    const read = await worker.recognize(imageSource, {}, {tsv:true});
+    const labels:Token[] = (read.data.tsv || '').split('\n').map(l=>l.split('\t'))
+      .filter(c=>c[0]==='5' && c[11]?.trim()).map(c=>({text:c[11].trim(),bbox:box(c)}));
     // Restrict whitelist to numbers, dots, and hyphens for highest accuracy
     await worker.setParameters({
       tessedit_char_whitelist: '0123456789.- ',
@@ -143,15 +159,11 @@ export async function runClientSideOCR(
         const cols = line.split('\t');
         // Level 5 corresponds to word in Tesseract TSV
         if (cols[0] === '5' && cols.length >= 12) {
-          const left = parseInt(cols[6], 10);
-          const top = parseInt(cols[7], 10);
-          const width = parseInt(cols[8], 10);
-          const height = parseInt(cols[9], 10);
           const conf = parseFloat(cols[10]);
           const rawText = cols[11]?.trim() || '';
 
           // Look for valid numbers
-          const numMatch = rawText.match(/-?\d+(?:\.\d+)?/);
+          const numMatch = rawText.match(/^-?(?:\d+(?:\.\d+)?|\.\d+)$/);
           if (numMatch) {
             const numericVal = parseFloat(numMatch[0]);
             if (!isNaN(numericVal)) {
@@ -159,12 +171,7 @@ export async function runClientSideOCR(
                 id: `ocr-word-${index++}-${Math.random().toString(36).substring(2, 7)}`,
                 text: numMatch[0],
                 confidence: isNaN(conf) ? 0 : conf,
-                bbox: {
-                  x0: left,
-                  y0: top,
-                  x1: left + width,
-                  y1: top + height,
-                },
+                bbox: box(cols),
                 numericValue: numericVal,
               });
             }
@@ -173,6 +180,7 @@ export async function runClientSideOCR(
       }
     }
 
+    for (const [word,pos] of inferLayout(labels,words)) Object.assign(word,pos);
     options.onProgress?.(1.0, '辨識完成');
     return {
       words,

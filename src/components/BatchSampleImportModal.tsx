@@ -1,3 +1,4 @@
+import {OcrMapping,initialRegion,type Match} from './OcrMapping';
 import { formatMoldBatch, splitMoldBatch } from '../lib/moldBatch';
 import React, { useState, useEffect, useRef } from 'react';
 import { 
@@ -194,6 +195,18 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
   const [activeSnippet, setActiveSnippet] = useState<{ val: number; url: string } | null>(null);
   const [showImagePanel, setShowImagePanel] = useState<boolean>(true);
 
+  const [manual,setManual]=useState(false);
+  const [region,setRegion]=useState(initialRegion);
+  const [chinese,setChinese]=useState(false);
+  const [mappingNote,setMappingNote]=useState('');
+  const [undo,setUndo]=useState<{before:BatchParsedRow[],after:BatchParsedRow[]} | null>(null);
+  const origin=useRef<{x:number,y:number}|null>(null);
+  const job=useRef(0);
+  useEffect(()=>()=>{if(imageUrl) URL.revokeObjectURL(imageUrl)},[imageUrl]);
+  function point(e:React.PointerEvent<HTMLDivElement>){
+    const b=e.currentTarget.getBoundingClientRect();
+    return {x:Math.min(1,Math.max(0,(e.clientX-b.left)/b.width)),y:Math.min(1,Math.max(0,(e.clientY-b.top)/b.height))};
+  }
   // Helper to create an empty row
   const createEmptyRow = (index: number): BatchParsedRow => {
     const emptyDefects: Record<string, boolean> = {};
@@ -214,6 +227,8 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
     if (isOpen) {
       setRows([]);
       setPasteText('');
+      job.current++;
+      setUndo(null);
       setImageUrl(null);
       setImageFile(null);
       setDetectedWords([]);
@@ -370,23 +385,22 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
     return () => {
       window.removeEventListener('paste', handleWindowPaste);
     };
-  }, [isOpen, dynamicDefectTypes, enhanceHandwriting]);
+  }, [isOpen, dynamicDefectTypes, enhanceHandwriting, chinese]);
 
   if (!isOpen) return null;
 
   // OCR Column Grouping Helper
   const getWordColumnGroup = (word: OCRWordResult): string => {
-    const midX = (word.bbox.x0 + word.bbox.x1) / 2;
-    if (midX >= 35 && midX <= 90) return 'DIA';
-    if (midX >= 91 && midX <= 150) return 'BC';
-    if (midX >= 151 && midX <= 215) return 'CT';
-    if (midX >= 216 && midX <= 455) return 'ET';
-    if (midX >= 456 && midX <= 525) return 'FC';
-    return 'other';
+    return word.field?.startsWith('et') ? 'ET' : word.field?.toUpperCase() ?? 'other';
   };
 
   // OCR Image Upload & Recognition Pipeline
   const handleImageUpload = (file: File) => {
+    setManual(false);
+    setRegion(initialRegion);
+    setMappingNote('');
+    setSelectedColumnFilter('all');
+    setActiveCell(null);
     setImageFile(file);
     const url = URL.createObjectURL(file);
     setImageUrl(url);
@@ -398,6 +412,7 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
 
   const triggerOCR = async (url: string, enhance: boolean) => {
     setIsProcessing(true);
+    const id=++job.current;
     setProgressPercent(10);
     setProgressText('正在載入截圖並分析解析度...');
 
@@ -410,91 +425,63 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
         img.onerror = reject;
       });
 
+      if(id!==job.current) return;
       const nw = img.naturalWidth || img.width;
       const nh = img.naturalHeight || img.height;
       setNaturalSize({ width: nw, height: nh });
 
-      let processedSource: HTMLCanvasElement | string = url;
-      if (enhance) {
-        setProgressText('增強對比與筆跡特徵...');
-        const canvas = preprocessImage(img, { enhanceHandwriting: true, binarize: true, contrast: 1.35 });
-        processedSource = canvas;
-      }
-
+      const processedSource=preprocessImage(img,{enhanceHandwriting:enhance,binarize:enhance,contrast:1.35});
       const { words } = await runClientSideOCR(processedSource, {
-        enhanceHandwriting: enhance,
+        original:{width:nw,height:nh},chinese,
         onProgress: (prog, text) => {
+          if(id!==job.current) return;
           setProgressPercent(Math.round(prog * 100));
           setProgressText(text);
         },
       });
 
+      if(id!==job.current) return;
       const wordsWithSnippets = words.map(w => ({
         ...w,
         snippetUrl: extractSnippet(img, w.bbox, 12),
       }));
 
       setDetectedWords(wordsWithSnippets);
-      processDetectedWordsIntoRows(wordsWithSnippets);
+      setMappingNote(words.some(w=>w.field)?'': '無法確定欄位，請手動框選或切換辨識設定重試。');
 
       setPasteFeedback(`OCR 辨識完成！共識別到 ${wordsWithSnippets.length} 個數值，已呈現在截圖熱區上。`);
       setTimeout(() => setPasteFeedback(null), 4000);
     } catch (err) {
+      if(id!==job.current) return;
       console.error('OCR Error:', err);
-      alert('截圖 OCR 辨識失敗，請確認圖片清晰度');
+      alert('辨識失敗，請檢查圖片與語言模型連線，或關閉中文後重試');
     } finally {
-      setIsProcessing(false);
+      if(id===job.current) setIsProcessing(false);
     }
   };
 
-  // Auto-fill entire sheet from OCR detected words
-  const processDetectedWordsIntoRows = (words: OCRWordResult[]) => {
-    if (words.length === 0) return;
-
-    const maxScanRows = Math.max(20, rows.length);
-    const candidateRows: BatchParsedRow[] = [];
-
-    for (let i = 1; i <= maxScanRows; i++) {
-      const rowYCenter = 150 + (i - 1) * 21.4;
-      const rowWords = words.filter(w => Math.abs((w.bbox.y0 + w.bbox.y1) / 2 - rowYCenter) < 11);
-
-      const findColVal = (minX: number, maxX: number) => {
-        const w = rowWords.find(w => {
-          const mx = (w.bbox.x0 + w.bbox.x1) / 2;
-          return mx >= minX && mx <= maxX;
-        });
-        return w ? w.numericValue : undefined;
-      };
-
-      const initialDefects: Record<string, boolean> = {};
-      dynamicDefectTypes.forEach(d => { initialDefects[d] = false; });
-
-      candidateRows.push({
-        sampleIndex: i,
-        sampleCode: `#${i}`,
-        dia: findColVal(35, 90),
-        bc: findColVal(91, 150),
-        ct: findColVal(151, 215),
-        et1: findColVal(216, 275),
-        et2: findColVal(276, 335),
-        et3: findColVal(336, 395),
-        et4: findColVal(396, 455),
-        fc: findColVal(456, 525), // FC (屈光度)
-        defects: initialDefects,
-        grainGrade: '',
-        enabled: true,
-      });
+  function applyMatches(matches:Match[]){
+    if(isProcessing) return;
+    const next=[...rows];
+    const toggles={...columnToggles};
+    const used=new Set(usedWordIds);
+    let count=0;
+    for(const {word,row,field} of matches){
+      if(next[row]?.[field]!=null) continue;
+      while(next.length<=row) next.push({...createEmptyRow(next.length+1),enabled:false});
+      next[row]={...next[row],[field]:word.numericValue,enabled:row>=rows.length || next[row].enabled};
+      toggles[field]=true;
+      used.add(word.id);
+      count++;
     }
-
-    // Only populate up to the last row with detected values (or user's current row count)
-    let lastValidIdx = -1;
-    candidateRows.forEach((r, idx) => {
-      const hasVal = [r.dia, r.bc, r.ct, r.et1, r.et2, r.et3, r.et4, r.fc].some(v => v !== undefined);
-      if (hasVal) lastValidIdx = idx;
-    });
-    const keepCount = Math.max(rows.length, lastValidIdx + 1);
-    setRows(keepCount > 0 ? candidateRows.slice(0, keepCount) : []);
-  };
+    if(count){
+      setUndo({before:rows,after:next});
+      setRows(next);
+      setColumnToggles(toggles);
+      setUsedWordIds(used);
+    }
+    setMappingNote('已填入 '+count+' 格，略過已有資料 '+(matches.length-count)+' 格。');
+  }
 
   // Interactive Tag Click on Image (Inserts into active focused cell)
   const handleWordClick = (word: OCRWordResult) => {
@@ -510,13 +497,7 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
     let targetCol = activeCell?.colKey;
 
     if (!targetCol) {
-      const grp = getWordColumnGroup(word);
-      if (grp === 'DIA') targetCol = 'dia';
-      else if (grp === 'BC') targetCol = 'bc';
-      else if (grp === 'CT') targetCol = 'ct';
-      else if (grp === 'ET') targetCol = 'et1';
-      else if (grp === 'FC') targetCol = 'fc';
-      else targetCol = 'dia';
+      targetCol = word.field ?? 'dia';
     }
 
     if (targetCol) {
@@ -1548,6 +1529,15 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                   </div>
                 </div>
 
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <label><input type="checkbox" checked={chinese} onChange={e=>setChinese(e.target.checked)}/> 中文標題</label>
+                  <label><input type="checkbox" checked={enhanceHandwriting} onChange={e=>setEnhanceHandwriting(e.target.checked)}/> 增強對比</label>
+                  <button type="button" disabled={isProcessing} onClick={()=>triggerOCR(imageUrl,enhanceHandwriting)}>重新辨識</button>
+                  {undo && undo.after===rows && <button type="button" onClick={()=>{setRows(undo.before);setUndo(null);setUsedWordIds(new Set());setMappingNote('已復原')}}>復原批次填入</button>}
+                  <span role="status">{mappingNote}</span>
+                </div>
+                {!isProcessing && <OcrMapping manual={manual} toggle={()=>{setManual(!manual);setSelectedColumnFilter('all')}} region={region} setRegion={setRegion}
+                  words={detectedWords} width={naturalSize.width} height={naturalSize.height} apply={applyMatches}/>}
                 {/* Column Filter Pills */}
                 {detectedWords.length > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-1.5 bg-slate-50 p-2 rounded-xl border border-slate-100">
@@ -1627,15 +1617,7 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                       )}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => processDetectedWordsIntoRows(detectedWords)}
-                      className="px-2.5 py-1 bg-gradient-to-r from-brand-600 to-indigo-600 text-white rounded-lg text-[10px] font-bold shadow-xs flex items-center gap-1 cursor-pointer hover:brightness-105"
-                      title="自動依照光學表格欄列對齊，整張辨識寫入右側"
-                    >
-                      <CheckCheck className="w-3 h-3" />
-                      一鍵全表自動帶入
-                    </button>
+
                   </div>
                 )}
 
@@ -1667,6 +1649,21 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                       className="w-full h-auto block select-none pointer-events-none rounded shadow-sm"
                     />
 
+                    {manual && <div className="absolute inset-0 z-20 touch-none cursor-crosshair"
+                      onPointerDown={e=>{origin.current=point(e);e.currentTarget.setPointerCapture(e.pointerId)}}
+                      onLostPointerCapture={()=>{origin.current=null}}
+                      onPointerMove={e=>{
+                        const a=origin.current;
+                        if(!a) return;
+                        const b=point(e);
+                        setRegion({...region,left:Math.min(a.x,b.x),right:Math.max(a.x,b.x),top:Math.min(a.y,b.y),bottom:Math.max(a.y,b.y)});
+                      }}>
+                      <div className="absolute pointer-events-none outline outline-indigo-600 bg-indigo-400/15" style={{
+                        left:region.left*100+'%',top:region.top*100+'%',width:(region.right-region.left)*100+'%',height:(region.bottom-region.top)*100+'%',
+                        backgroundImage:'linear-gradient(to right,#6366f1 1px,transparent 1px),linear-gradient(to bottom,#6366f1 1px,transparent 1px)',
+                        backgroundSize:100/(region.cols||1)+'% '+100/(region.rows||1)+'%'
+                      }}/>
+                    </div>}
                     {/* Interactive Hotspot Bounding Boxes */}
                     {naturalSize.width > 0 && naturalSize.height > 0 && detectedWords.map((word) => {
                       const colGroup = getWordColumnGroup(word);
@@ -1695,7 +1692,7 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                             "group absolute cursor-pointer rounded transition-all",
                             isUsed
                               ? "bg-emerald-500/20 border-2 border-emerald-500 ring-1 ring-emerald-400 z-10"
-                              : "bg-blue-500/20 border border-blue-500 hover:bg-blue-500/40 hover:border-blue-700 hover:ring-2 hover:ring-blue-400 z-15"
+                              : word.confidence<80 ? "bg-amber-400/20 border border-amber-600" : "bg-blue-500/20 border border-blue-500 hover:bg-blue-500/40 hover:border-blue-700 hover:ring-2 hover:ring-blue-400 z-15"
                           )}
                         >
                           <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1 px-1.5 py-0.5 bg-slate-900/90 text-white rounded text-[10px] font-mono font-bold whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-30 shadow-md">

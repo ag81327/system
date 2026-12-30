@@ -144,7 +144,7 @@ export const OCRDataAssistant: React.FC<OCRDataAssistantProps> = ({
       }
 
       const { words } = await runClientSideOCR(processedSource, {
-        enhanceHandwriting: enhance,
+        original: { width: nw, height: nh },
         onProgress: (prog, text) => {
           setProgress(Math.round(prog * 100));
           setStatusText(text);
