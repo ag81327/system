@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@gutenye/ocr-models": "1.4.2",
     "@tailwindcss/typography": "^0.5.19",
     "@tailwindcss/vite": "^4.1.14",
     "@tiptap/extension-image": "^3.22.2",
@@ -31,6 +32,7 @@
     "jspdf": "^4.2.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "onnxruntime-web": "1.22.0",
     "plotly.js-dist-min": "^3.5.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

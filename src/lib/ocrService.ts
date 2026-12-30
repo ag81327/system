@@ -1,5 +1,8 @@
-import { inferLayout, type Field, type Token } from './ocrLayout';
+import {scanGrid} from './ocrGridWorker';
+import type {GridTag} from './ocrGrid';
+import { inferLayout, measurementText, type Field } from './ocrLayout';
 export interface OCRWordResult {
+  comparison?: import('./ocrConsensus').Comparison;
   field?: Field;
   row?: number;
   id: string;
@@ -111,20 +114,24 @@ export function extractSnippet(
 export async function runClientSideOCR(
   imageSource: string | HTMLCanvasElement | HTMLImageElement,
   options: {
+    source?: HTMLImageElement;
     original?: {width:number;height:number};
     chinese?: boolean;
     onProgress?: (progress: number, status: string) => void;
   } = {}
-): Promise<{ words: OCRWordResult[]; rawText: string }> {
+): Promise<{ words: OCRWordResult[]; rawText: string; tags?:GridTag[] }> {
   // Dynamically import tesseract.js
   const Tesseract = await import('tesseract.js');
   
   options.onProgress?.(0.1, '正在初始化 OCR 引擎...');
 
-  const worker = await Tesseract.createWorker(options.chinese ? 'eng+chi_tra' : 'eng', 1, {
+  let scanning=false;
+  const worker = await Tesseract.createWorker(options.chinese !== false ? 'chi_tra' : 'eng', 1, {
+    langPath: new URL('/', window.location.href).href,
     logger: m => {
+      if(scanning) return;
       if (m.status === 'recognizing text') {
-        options.onProgress?.(0.2 + (m.progress || 0) * 0.75, '正在分析表格與數字...');
+        options.onProgress?.(0.2 + (m.progress || 0) * (options.source ? 0.35 : 0.75), '正在分析表格與數字...');
       } else if (m.status) {
         options.onProgress?.(0.2, `狀態: ${m.status}`);
       }
@@ -137,54 +144,40 @@ export async function runClientSideOCR(
     const box = (c:string[])=>({x0:+c[6]*sx,y0:+c[7]*sy,x1:(+c[6]+ +c[8])*sx,y1:(+c[7]+ +c[9])*sy});
     await worker.setParameters({tessedit_pageseg_mode:Tesseract.PSM.SPARSE_TEXT});
     const read = await worker.recognize(imageSource, {}, {tsv:true});
-    const labels:Token[] = (read.data.tsv || '').split('\n').map(l=>l.split('\t'))
-      .filter(c=>c[0]==='5' && c[11]?.trim()).map(c=>({text:c[11].trim(),bbox:box(c)}));
-    // Restrict whitelist to numbers, dots, and hyphens for highest accuracy
-    await worker.setParameters({
-      tessedit_char_whitelist: '0123456789.- ',
-      tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT, // sparse text is optimal for tables and floating numbers
-    });
-
-    options.onProgress?.(0.3, '正在進行光學字符識別...');
-    const result = await worker.recognize(imageSource, {}, { tsv: true });
-    
-    // Process words and extract numeric candidates from TSV output
-    const words: OCRWordResult[] = [];
-    
-    if (result.data.tsv) {
-      const tsvLines = result.data.tsv.trim().split('\n');
-      let index = 0;
-
-      for (const line of tsvLines) {
-        const cols = line.split('\t');
-        // Level 5 corresponds to word in Tesseract TSV
-        if (cols[0] === '5' && cols.length >= 12) {
-          const conf = parseFloat(cols[10]);
-          const rawText = cols[11]?.trim() || '';
-
-          // Look for valid numbers
-          const numMatch = rawText.match(/^-?(?:\d+(?:\.\d+)?|\.\d+)$/);
-          if (numMatch) {
-            const numericVal = parseFloat(numMatch[0]);
-            if (!isNaN(numericVal)) {
-              words.push({
-                id: `ocr-word-${index++}-${Math.random().toString(36).substring(2, 7)}`,
-                text: numMatch[0],
-                confidence: isNaN(conf) ? 0 : conf,
-                bbox: box(cols),
-                numericValue: numericVal,
-              });
-            }
-          }
-        }
+    if(options.source){
+      scanning=true
+      const grid=await scanGrid(options.source,worker,options.chinese!==false,
+        n=>options.onProgress?.(.55+.44*n,'逐格辨識並交叉核對…'))
+        .catch(error=>{console.warn('格線辨識失敗，使用全文結果',error);return undefined})
+      if(grid){
+        options.onProgress?.(1,'辨識完成')
+        return {words:grid.words.map((word,i)=>({...word,id:'grid-'+i})),tags:grid.tags,
+          rawText:grid.tags.filter(t=>t.kind==='header').map(t=>t.text).join(' | ')+'\n'+read.data.text}
       }
+    }
+    const labels = (read.data.tsv || '').split('\n')
+      .map(line => line.split('\t'))
+      .filter(c => c[0] === '5' && c[11]?.trim())
+      .map(c => ({ text: c[11].trim(), bbox: box(c), confidence: Number(c[10]) || 0 }));
+
+    // A digit-only pass over the entire page forces text into numeric shapes.
+    const words: OCRWordResult[] = [];
+    for (const label of labels) {
+      const text = measurementText(label, labels);
+      if (text === undefined) continue;
+      words.push({
+        ...label,
+        id: 'ocr-word-' + words.length + '-' + Math.random().toString(36).slice(2, 7),
+        text,
+        numericValue: Number(text),
+      });
     }
 
     for (const [word,pos] of inferLayout(labels,words)) Object.assign(word,pos);
     options.onProgress?.(1.0, '辨識完成');
     return {
       words,
-      rawText: result.data.text || '',
+      rawText: (read.data.text || '').replace(/([\p{Script=Han}])[ \t]+(?=\p{Script=Han})/gu, '$1').replace(/\n{2,}/g, '\n').trim(),
     };
   } finally {
     await worker.terminate();

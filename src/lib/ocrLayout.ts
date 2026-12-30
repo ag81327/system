@@ -1,5 +1,26 @@
 ﻿export type Field = 'dia'|'bc'|'ct'|'et1'|'et2'|'et3'|'et4'|'fc'
 export type Token = {text:string,bbox:{x0:number,y0:number,x1:number,y1:number}}
+
+// Keep the original word boundaries so labels such as BC, ET1 and 第2片
+// cannot become measurements by discarding their letters.
+export function measurementText(token:Token, tokens:Token[]):string | undefined {
+  const text=token.text.normalize('NFKC').replace(/^−/,'-')
+  if(!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(text) || !Number.isFinite(Number(text))) return
+  const a=token.bbox
+  const h=a.y1-a.y0
+  for(const other of tokens){
+    if(other===token) continue
+    const b=other.bbox
+    if(Math.min(a.y1,b.y1)-Math.max(a.y0,b.y0)<h*.5) continue
+    const gap=Math.max(a.x0-b.x1,b.x0-a.x1)
+    if(gap>h*.45) continue
+    const label=other.text.normalize('NFKC')
+    if(b.x0<a.x0 && /(?:第|#|ET-?|No\.?|LOT|[+−-])$/i.test(label)) return
+    if(b.x0>=a.x1 && /^(片|度|號|組|次|\/|%)/.test(label)) return
+    if(gap<h*.16 && /[\p{L}#\/]/u.test(label)) return
+  }
+  return text
+}
 export type Position = {field:Field,row:number}
 const x = (w:Token)=>(w.bbox.x0+w.bbox.x1)/2
 const y = (w:Token)=>(w.bbox.y0+w.bbox.y1)/2
@@ -95,15 +116,15 @@ export function inferLayout<T extends Token>(labels:Token[], numbers:T[]){
   return positions
 }
 
-export type Region={left:number,top:number,right:number,bottom:number,rows:number,cols:number,down:boolean,start:number,field:Field}
-export function mapRegion<T extends Token>(items:T[],r:Region){
-  const cells=new Map<number,T[]>()
-  for(const w of items){
-    const col=Math.floor((x(w)-r.left)*r.cols/(r.right-r.left))
-    const row=Math.floor((y(w)-r.top)*r.rows/(r.bottom-r.top))
-    if(!(col>=0 && col<r.cols && row>=0 && row<r.rows)) continue
-    const index=r.start-1+(r.down?col*r.rows+row:row*r.cols+col)
-    cells.set(index,[...(cells.get(index)??[]),w])
-  }
-  return [...cells].flatMap(([row,hits])=>hits.length===1?[{word:hits[0],row,field:r.field}]:[])
+type Point={x:number,y:number}
+export function dragRegion(a:Point,b:Point){
+  return {left:Math.min(a.x,b.x),top:Math.min(a.y,b.y),right:Math.max(a.x,b.x),bottom:Math.max(a.y,b.y)}
+}
+export type Region=ReturnType<typeof dragRegion>
+export function cropBounds(region:Region,width:number,height:number){
+  const x=Math.floor(region.left*width),y=Math.floor(region.top*height)
+  return {x,y,width:Math.ceil(region.right*width)-x,height:Math.ceil(region.bottom*height)-y}
+}
+export function shiftBox(b:Token['bbox'],x:number,y:number){
+  return {x0:b.x0+x,y0:b.y0+y,x1:b.x1+x,y1:b.y1+y}
 }

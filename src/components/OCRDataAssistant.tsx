@@ -39,6 +39,7 @@ export const OCRDataAssistant: React.FC<OCRDataAssistantProps> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [statusText, setStatusText] = useState('');
+  const [ocrText,setOcrText]=useState('');
   const [detectedWords, setDetectedWords] = useState<OCRWordResult[]>([]);
   const [usedWordIds, setUsedWordIds] = useState<Set<string>>(new Set());
   const [enhanceHandwriting, setEnhanceHandwriting] = useState(false);
@@ -103,6 +104,7 @@ export const OCRDataAssistant: React.FC<OCRDataAssistantProps> = ({
   const handleImageUpload = (file: File) => {
     setImageFile(file);
     const url = URL.createObjectURL(file);
+    setOcrText('');
     setImageUrl(url);
     setDetectedWords([]);
     setUsedWordIds(new Set());
@@ -143,8 +145,8 @@ export const OCRDataAssistant: React.FC<OCRDataAssistantProps> = ({
         processedSource = canvas;
       }
 
-      const { words } = await runClientSideOCR(processedSource, {
-        original: { width: nw, height: nh },
+      const { words,rawText } = await runClientSideOCR(processedSource, {
+        source: img, original: { width: nw, height: nh },
         onProgress: (prog, text) => {
           setProgress(Math.round(prog * 100));
           setStatusText(text);
@@ -156,6 +158,7 @@ export const OCRDataAssistant: React.FC<OCRDataAssistantProps> = ({
         snippetUrl: extractSnippet(img, w.bbox, 12),
       }));
 
+      setOcrText(rawText);
       setDetectedWords(wordsWithSnippets);
     } catch (err) {
       console.error('OCR Error:', err);
@@ -176,6 +179,7 @@ export const OCRDataAssistant: React.FC<OCRDataAssistantProps> = ({
    * - Summary: bottom row (y > 580)
    */
   const getWordColumnGroup = (word: OCRWordResult): string => {
+    if (word.field) return word.field.startsWith('et') ? 'ET' : word.field.toUpperCase();
     const { bbox } = word;
     const midX = (bbox.x0 + bbox.x1) / 2;
     const midY = (bbox.y0 + bbox.y1) / 2;
@@ -420,6 +424,14 @@ export const OCRDataAssistant: React.FC<OCRDataAssistantProps> = ({
             </div>
           )}
 
+          {imageUrl && !isProcessing && ocrText && (
+            <details className="rounded-lg bg-slate-50 p-2 text-xs text-slate-700">
+              <summary className="cursor-pointer font-semibold">
+                辨識原文 · {ocrText.match(/\p{Script=Han}/gu)?.length || 0} 個中文字（點開核對）
+              </summary>
+              <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap font-sans">{ocrText}</pre>
+            </details>
+          )}
           {/* Column Smart Filter Toolbar */}
           {imageUrl && detectedWords.length > 0 && (
             <div className="bg-white p-2.5 rounded-xl border border-slate-200 shadow-xs space-y-1.5">

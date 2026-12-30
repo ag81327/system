@@ -1,4 +1,6 @@
-import {OcrMapping,initialRegion,type Match} from './OcrMapping';
+import {dragRegion,cropBounds,shiftBox,type Region} from '../lib/ocrLayout';
+import type {GridTag} from '../lib/ocrGrid';
+import {OcrMapping,type Match} from './OcrMapping';
 import { formatMoldBatch, splitMoldBatch } from '../lib/moldBatch';
 import React, { useState, useEffect, useRef } from 'react';
 import { 
@@ -189,15 +191,19 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [zoomLevel, setZoomLevel] = useState<number>(100);
   const [enhanceHandwriting, setEnhanceHandwriting] = useState<boolean>(true);
+  const [gridTags,setGridTags]=useState<GridTag[]>([]);
+  const [ocrText,setOcrText]=useState('');
   const [detectedWords, setDetectedWords] = useState<OCRWordResult[]>([]);
   const [usedWordIds, setUsedWordIds] = useState<Set<string>>(new Set());
   const [selectedColumnFilter, setSelectedColumnFilter] = useState<string>('all');
   const [activeSnippet, setActiveSnippet] = useState<{ val: number; url: string } | null>(null);
   const [showImagePanel, setShowImagePanel] = useState<boolean>(true);
 
-  const [manual,setManual]=useState(false);
-  const [region,setRegion]=useState(initialRegion);
-  const [chinese,setChinese]=useState(false);
+  const [region,setRegion]=useState<Region|null>(null);
+  const [drag,setDrag]=useState<Region|null>(null);
+  const selection=drag??region;
+  const dragged=useRef(false);
+  const [chinese,setChinese]=useState(true);
   const [mappingNote,setMappingNote]=useState('');
   const [undo,setUndo]=useState<{before:BatchParsedRow[],after:BatchParsedRow[]} | null>(null);
   const origin=useRef<{x:number,y:number}|null>(null);
@@ -396,13 +402,15 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
 
   // OCR Image Upload & Recognition Pipeline
   const handleImageUpload = (file: File) => {
-    setManual(false);
-    setRegion(initialRegion);
+    setRegion(null);
+    setDrag(null);
     setMappingNote('');
     setSelectedColumnFilter('all');
     setActiveCell(null);
     setImageFile(file);
     const url = URL.createObjectURL(file);
+    setGridTags([]);
+    setOcrText('');
     setImageUrl(url);
     setDetectedWords([]);
     setUsedWordIds(new Set());
@@ -410,7 +418,14 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
     triggerOCR(url, enhanceHandwriting);
   };
 
-  const triggerOCR = async (url: string, enhance: boolean) => {
+  const triggerOCR = async (url: string, enhance: boolean, area:Region|null=null) => {
+    setSelectedColumnFilter('all');
+    setActiveSnippet(null);
+    setMappingNote('');
+    setDetectedWords([]);
+    setGridTags([]);
+    setOcrText('');
+    setRegion(area);
     setIsProcessing(true);
     const id=++job.current;
     setProgressPercent(10);
@@ -430,9 +445,23 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
       const nh = img.naturalHeight || img.height;
       setNaturalSize({ width: nw, height: nh });
 
-      const processedSource=preprocessImage(img,{enhanceHandwriting:enhance,binarize:enhance,contrast:1.35});
-      const { words } = await runClientSideOCR(processedSource, {
-        original:{width:nw,height:nh},chinese,
+      const bounds=area?cropBounds(area,nw,nh):{x:0,y:0,width:nw,height:nh};
+      let source=img;
+      if(area){
+        const canvas=document.createElement('canvas');
+        canvas.width=bounds.width;
+        canvas.height=bounds.height;
+        const ctx=canvas.getContext('2d');
+        if(!ctx) throw Error('Canvas unavailable');
+        ctx.drawImage(img,-bounds.x,-bounds.y);
+        source=new Image();
+        source.src=canvas.toDataURL('image/png');
+        await source.decode();
+        if(id!==job.current) return;
+      }
+      const processedSource=preprocessImage(source,{enhanceHandwriting:enhance,binarize:enhance,contrast:1.35});
+      const { words,rawText,tags } = await runClientSideOCR(processedSource, {
+        source,original:bounds,chinese,
         onProgress: (prog, text) => {
           if(id!==job.current) return;
           setProgressPercent(Math.round(prog * 100));
@@ -441,13 +470,15 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
       });
 
       if(id!==job.current) return;
-      const wordsWithSnippets = words.map(w => ({
-        ...w,
-        snippetUrl: extractSnippet(img, w.bbox, 12),
-      }));
-
+      const wordsWithSnippets = words.map(w => {
+        const bbox=shiftBox(w.bbox,bounds.x,bounds.y);
+        return {...w,bbox,snippetUrl:extractSnippet(img,bbox,12)};
+      });
+      setGridTags((tags??[]).map(t=>({...t,bbox:shiftBox(t.bbox,bounds.x,bounds.y)})));
+      setUsedWordIds(new Set());
+      setOcrText(rawText);
       setDetectedWords(wordsWithSnippets);
-      setMappingNote(words.some(w=>w.field)?'': '無法確定欄位，請手動框選或切換辨識設定重試。');
+      setMappingNote(!words.length?'未讀到數值，請放寬框選範圍重試。':words.some(w=>w.field)?'':'請先選右側儲存格，再點圖中的數值填入。');
 
       setPasteFeedback(`OCR 辨識完成！共識別到 ${wordsWithSnippets.length} 個數值，已呈現在截圖熱區上。`);
       setTimeout(() => setPasteFeedback(null), 4000);
@@ -1478,7 +1509,7 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                       OCR 智慧助理截圖對照
                     </span>
                     <span className="text-[10px] text-slate-400">
-                      點擊圖片藍框可直接填入右側儲存格
+                      拖曳框選即辨識，點選數值可填入
                     </span>
                   </div>
 
@@ -1532,12 +1563,26 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                 <div className="flex flex-wrap items-center gap-3 text-xs">
                   <label><input type="checkbox" checked={chinese} onChange={e=>setChinese(e.target.checked)}/> 中文標題</label>
                   <label><input type="checkbox" checked={enhanceHandwriting} onChange={e=>setEnhanceHandwriting(e.target.checked)}/> 增強對比</label>
-                  <button type="button" disabled={isProcessing} onClick={()=>triggerOCR(imageUrl,enhanceHandwriting)}>重新辨識</button>
+                  <button type="button" disabled={isProcessing} onClick={()=>triggerOCR(imageUrl,enhanceHandwriting,region)}>{region?'重辨選區':'重新辨識'}</button>
+                  {region && <button type="button" disabled={isProcessing} className="font-bold text-indigo-700" onClick={()=>triggerOCR(imageUrl,enhanceHandwriting)}>辨識整張圖</button>}
                   {undo && undo.after===rows && <button type="button" onClick={()=>{setRows(undo.before);setUndo(null);setUsedWordIds(new Set());setMappingNote('已復原')}}>復原批次填入</button>}
                   <span role="status">{mappingNote}</span>
                 </div>
-                {!isProcessing && <OcrMapping manual={manual} toggle={()=>{setManual(!manual);setSelectedColumnFilter('all')}} region={region} setRegion={setRegion}
-                  words={detectedWords} width={naturalSize.width} height={naturalSize.height} apply={applyMatches}/>}
+                {imageUrl && !isProcessing && ocrText && (
+            <details className="rounded-lg bg-slate-50 p-2 text-xs text-slate-700">
+              <summary className="cursor-pointer font-semibold">
+                辨識原文 · {ocrText.match(/\p{Script=Han}/gu)?.length || 0} 個中文字（點開核對）
+              </summary>
+              <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap font-sans">{ocrText}</pre>
+            </details>
+          )}
+                {!isProcessing && <OcrMapping words={detectedWords} apply={applyMatches}/>}
+                {!!gridTags.length && <div className="text-xs text-slate-700 space-y-1">
+                  <div>格線辨識 · {detectedWords.length} 個數值 · 略過 {gridTags.filter(t=>t.kind==='summary').length} 個統計列 · {gridTags.filter(t=>t.kind==='missing').length} 格待核對</div>
+                  {gridTags.some(t=>t.kind==='warning'||t.kind==='verified') && <div>統計核對一致 {gridTags.filter(t=>t.kind==='verified').length} 格 · 不符 {gridTags.filter(t=>t.kind==='warning').length} 格（紅框）</div>}
+                  <div className="text-teal-700">綠框為文字與片號（滑鼠移入核對），紫框為疑似勾選（僅供核對，不匯入）</div>
+                  <div>{gridTags.filter(t=>t.kind==='header').map(t=>t.text).join(' · ')}</div>
+                </div>}
                 {/* Column Filter Pills */}
                 {detectedWords.length > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-1.5 bg-slate-50 p-2 rounded-xl border border-slate-100">
@@ -1636,7 +1681,32 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                 {/* Interactive Image Canvas Viewport */}
                 <div className="flex-1 overflow-auto border border-slate-200 rounded-xl bg-slate-900/5 p-2 relative min-h-[300px]">
                   <div 
-                    className="relative mx-auto transition-all"
+                    className="relative mx-auto cursor-crosshair select-none touch-none"
+                    onPointerDown={e=>{
+                      if(!e.isPrimary || e.button!==0) return;
+                      dragged.current=false;
+                      origin.current=point(e);
+                      (e.target as Element).setPointerCapture(e.pointerId);
+                    }}
+                    onPointerMove={e=>{
+                      if(!e.isPrimary || !origin.current) return;
+                      const rect=dragRegion(origin.current,point(e));
+                      if((rect.right-rect.left)*e.currentTarget.clientWidth>4 || (rect.bottom-rect.top)*e.currentTarget.clientHeight>4){
+                        dragged.current=true;
+                        setDrag(rect);
+                      }
+                    }}
+                    onPointerUp={e=>{
+                      if(!e.isPrimary || !origin.current) return;
+                      const rect=dragRegion(origin.current,point(e));
+                      origin.current=null;
+                      setDrag(null);
+                      if((rect.right-rect.left)*e.currentTarget.clientWidth<5 || (rect.bottom-rect.top)*e.currentTarget.clientHeight<5) return;
+                      dragged.current=true;
+                      triggerOCR(imageUrl,enhanceHandwriting,rect);
+                    }}
+                    onLostPointerCapture={e=>{if(e.isPrimary){origin.current=null;setDrag(null)}}}
+                    onClickCapture={e=>{if(dragged.current) e.stopPropagation()}}
                     style={{ width: `${zoomLevel}%` }}
                   >
                     <img
@@ -1649,21 +1719,16 @@ export const BatchSampleImportModal: React.FC<BatchSampleImportModalProps> = ({
                       className="w-full h-auto block select-none pointer-events-none rounded shadow-sm"
                     />
 
-                    {manual && <div className="absolute inset-0 z-20 touch-none cursor-crosshair"
-                      onPointerDown={e=>{origin.current=point(e);e.currentTarget.setPointerCapture(e.pointerId)}}
-                      onLostPointerCapture={()=>{origin.current=null}}
-                      onPointerMove={e=>{
-                        const a=origin.current;
-                        if(!a) return;
-                        const b=point(e);
-                        setRegion({...region,left:Math.min(a.x,b.x),right:Math.max(a.x,b.x),top:Math.min(a.y,b.y),bottom:Math.max(a.y,b.y)});
-                      }}>
-                      <div className="absolute pointer-events-none outline outline-indigo-600 bg-indigo-400/15" style={{
-                        left:region.left*100+'%',top:region.top*100+'%',width:(region.right-region.left)*100+'%',height:(region.bottom-region.top)*100+'%',
-                        backgroundImage:'linear-gradient(to right,#6366f1 1px,transparent 1px),linear-gradient(to bottom,#6366f1 1px,transparent 1px)',
-                        backgroundSize:100/(region.cols||1)+'% '+100/(region.rows||1)+'%'
-                      }}/>
-                    </div>}
+                    {selection && <div className="absolute z-30 pointer-events-none outline-2 outline-indigo-600 bg-indigo-400/10" style={{
+                      left:selection.left*100+'%',top:selection.top*100+'%',
+                      width:(selection.right-selection.left)*100+'%',height:(selection.bottom-selection.top)*100+'%'
+                    }}/>}
+                    {naturalSize.width>0 && gridTags.map(({bbox:b,kind,text},i)=>
+                      <div key={i} title={text} className={cn('absolute rounded-sm border',
+                        kind==='mark'?'border-purple-600 bg-purple-500/20':kind==='warning'||kind==='missing'?'border-red-600 bg-red-500/15':
+                        kind==='summary'?'border-slate-500 bg-slate-500/20':'border-teal-500 bg-teal-400/10')}
+                        style={{left:b.x0/naturalSize.width*100+'%',top:b.y0/naturalSize.height*100+'%',
+                          width:(b.x1-b.x0)/naturalSize.width*100+'%',height:(b.y1-b.y0)/naturalSize.height*100+'%'}}/>)}
                     {/* Interactive Hotspot Bounding Boxes */}
                     {naturalSize.width > 0 && naturalSize.height > 0 && detectedWords.map((word) => {
                       const colGroup = getWordColumnGroup(word);
